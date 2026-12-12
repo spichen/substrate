@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,28 +20,31 @@ import (
 	"fmt"
 	"log/slog"
 
+	"google.golang.org/grpc/codes"
+
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/apivalidation"
 	"go.ate.dev/substrate/cmd/ateapi/internal/ateletauth"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/resources"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 )
 
 // RequestActorSuspend suspends an Actor on behalf of the Worker hosting it. The
 // caller must be an atelet running on the Worker's node.
-func (s *Server) RequestActorSuspend(ctx context.Context, req *ateapipb.RequestActorSuspendRequest) (*ateapipb.RequestActorSuspendResponse, error) {
+func (s *Server) RequestActorSuspend(ctx context.Context, req *ateapi.RequestActorSuspendRequest) (*ateapi.RequestActorSuspendResponse, error) {
 	caller, err := ateletauth.Authenticate(ctx, s.ateletSPIFFEID)
 	if err != nil {
 		return nil, err
 	}
-	if errs := apivalidation.ValidateRequestActorSuspendRequest(ctx, req); len(errs) > 0 {
+	if errs := apivalidation.ValidateRequestActorSuspendRequest(ctx, s.gates, req); len(errs) > 0 {
 		return nil, resources.ToAPIError(errs)
 	}
 
 	workerName := req.GetWorker().GetName()
 	actorRef := resources.ActorRefFromObjectRef(req.GetActor())
-	if err := s.authorizeHostedActor(ctx, caller, workerName, actorRef, req.GetActorUid()); err != nil {
+	actor, err := s.authorizeHostedActor(ctx, caller, workerName, actorRef, req.GetActorUid())
+	if err != nil {
 		return nil, err
 	}
 
@@ -50,12 +53,25 @@ func (s *Server) RequestActorSuspend(ctx context.Context, req *ateapipb.RequestA
 	// suspendable, and a proposal that races a resume, suspend, or delete loses
 	// to whichever holds the Actor's lease.
 	//
-	// TODO: the checks above run outside the Actor's lease, so there is a small
-	// race with the suspend that follows: within the one round trip it takes
-	// the workflow to acquire the lease, the Actor can be resumed onto another
-	// Worker, or deleted and recreated under the same name, and the workflow
-	// suspends whatever the reference resolves to by then. See #1773.
-	resp, err := s.control.SuspendActor(ctx, &ateapipb.SuspendActorRequest{Actor: req.GetActor()})
+	// The checks above run outside the Actor's lease. The uid and version
+	// preconditions make the workflow refuse the Actor if anything wrote it
+	// since, such as a resume onto another Worker or a delete and recreate.
+	resp, err := s.control.SuspendActor(ctx, &ateapi.SuspendActorRequest{
+		Actor: req.GetActor(),
+		Options: &ateapi.SuspendOptions{
+			Uid:     actor.GetMetadata().GetUid(),
+			Version: actor.GetMetadata().GetVersion(),
+		},
+	})
+	if apierror.Code(err) == codes.Aborted {
+		// The workflow also refuses with ABORTED when a precondition fails.
+		// Check again so an Actor the caller no longer hosts is NotFound, as
+		// above. If the caller still hosts it, the ABORTED stands, and the
+		// worker retries against the Actor's new version.
+		if _, authErr := s.authorizeHostedActor(ctx, caller, workerName, actorRef, req.GetActorUid()); apierror.Code(authErr) == codes.NotFound {
+			return nil, authErr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -64,20 +80,21 @@ func (s *Server) RequestActorSuspend(ctx context.Context, req *ateapipb.RequestA
 		slog.String("actor", actorRef.String()),
 		slog.String("actor_uid", req.GetActorUid()),
 		slog.String("node", caller.NodeName))
-	return &ateapipb.RequestActorSuspendResponse{Actor: resp.GetActor()}, nil
+	return &ateapi.RequestActorSuspendResponse{Actor: resp.GetActor()}, nil
 }
 
 // authorizeHostedActor checks that the calling atelet may speak for actorRef:
 // workerName must be on the caller's node, and the actor must be assigned to it.
-func (s *Server) authorizeHostedActor(ctx context.Context, caller *ateletauth.Caller, workerName string, actorRef resources.ActorRef, actorUID string) error {
+// It returns the actor it checked.
+func (s *Server) authorizeHostedActor(ctx context.Context, caller *ateletauth.Caller, workerName string, actorRef resources.ActorRef, actorUID string) (*ateapi.Actor, error) {
 	// Use authoritative state to authorize the request, never the request
 	// itself: the caller proves which node it is on, and nothing else.
 	worker, err := s.store.GetWorker(ctx, workerName)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return apierror.NotFound("Worker %s not found", workerName)
+			return nil, apierror.NotFound("Worker %s not found", workerName).WithCause(err)
 		}
-		return fmt.Errorf("while fetching worker %s: %w", workerName, err)
+		return nil, fmt.Errorf("while fetching worker %s: %w", workerName, err)
 	}
 	if worker.GetNodeName() != caller.NodeName {
 		// Do not disclose Workers on other nodes.
@@ -86,17 +103,20 @@ func (s *Server) authorizeHostedActor(ctx context.Context, caller *ateletauth.Ca
 			slog.String("worker_node", worker.GetNodeName()),
 			slog.String("caller_node", caller.NodeName),
 			slog.String("caller_pod", caller.PodName))
-		return apierror.NotFound("Worker %s not found", workerName)
+		return nil, apierror.NotFound("Worker %s not found", workerName)
 	}
 
 	actor, err := s.store.GetActor(ctx, actorRef)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return apierror.NotFound("Actor %s not found", actorRef)
+			return nil, apierror.NotFound("Actor %s not found", actorRef).WithCause(err)
 		}
-		return fmt.Errorf("while fetching actor %s: %w", actorRef, err)
+		return nil, fmt.Errorf("while fetching actor %s: %w", actorRef, err)
 	}
-	return checkActorHostedBy(ctx, actor, workerName, actorUID)
+	if err := checkActorHostedBy(ctx, actor, workerName, actorUID); err != nil {
+		return nil, err
+	}
+	return actor, nil
 }
 
 // checkActorHostedBy reports whether the Worker may speak for this Actor: the
@@ -106,7 +126,7 @@ func (s *Server) authorizeHostedActor(ctx context.Context, caller *ateletauth.Ca
 // Both failures are NotFound rather than PermissionDenied, as for a Worker on
 // another node: an atelet learns nothing about Actors it does not host, not
 // even that they exist.
-func checkActorHostedBy(ctx context.Context, actor *ateapipb.Actor, workerName, actorUID string) error {
+func checkActorHostedBy(ctx context.Context, actor *ateapi.Actor, workerName, actorUID string) error {
 	actorRef := resources.ActorRefFromActor(actor)
 	if got := actor.GetMetadata().GetUid(); got != actorUID {
 		// The named Actor was deleted and recreated, and the caller never

@@ -48,17 +48,17 @@ Apply all areas that are touched. Most issues need one or two; a few need more.
 
 | Label | Scope |
 |---|---|
-| `area/api` | User-facing Substrate API (`pkg/proto/ateapipb/`, proto definitions, API semantics, versioning) |
+| `area/api` | User-facing Substrate API (`api/ateapi/v1/`, proto definitions, API semantics, versioning) |
 | `area/api-machinery` | API server internals: RPC handlers, storage layer, syncer, controllers (`cmd/ateapi/`, `cmd/atecontroller/`) |
 | `area/network` | Networking: atenet-router, Envoy, ext_proc, DNS, xDS, ingress (`cmd/atenet/`) |
 | `area/node` | Node agent and worker lifecycle: atelet, sandbox launch, OCI, cgroups (`cmd/atelet/`) |
 | `area/gvisor` | gVisor sandbox specifics: runsc integration, GPU in gVisor, gVisor OCI (`cmd/ateworker-gvisor/`) |
-| `area/microVM` | Micro-VM sandbox specifics: cloud-hypervisor, kata, snapshot/restore (`cmd/ateworker-microvm/`) |
+| `area/microVM` | MicroVM sandbox specifics: cloud-hypervisor, kata, snapshot/restore (`cmd/ateworker-microvm/`) |
 | `area/storage` | Snapshot storage, image cache, GCS/S3 backends, retention (`internal/imagecache/`, ActorSnapshot) |
 | `area/scheduling` | WorkerPool sizing, actor placement, HPA, resource allocation |
 | `area/observability` | Metrics, tracing, logging, OTLP, OTel SDK integration |
 | `area/security` | Auth, mTLS, RBAC, threat detection, credential management, PodCertificate |
-| `area/identity` | Actor identity, token issuance, JWT auth, ActorIdentity extension |
+| `area/identity` | Actor identity, token issuance, JWT auth, WorkerForActorIdentity extension |
 | `area/dev-infra` | CI/CD, GitHub Actions, presubmit checks, tooling, proto generation |
 | `area/tests` | Test coverage, flaky tests, test infrastructure (not a bug in production code) |
 | `area/cli` | `kubectl-ate` CLI plugin |
@@ -79,8 +79,8 @@ Do not guess.
 
 ### Status labels
 
-Apply only when clearly appropriate. Never add `wontfix`, `duplicate`, or `invalid`
-yourself — those are maintainer decisions.
+Apply only when clearly appropriate. Never add `ready-for-pr`, `wontfix`, `duplicate`,
+or `invalid` yourself, as those are maintainer decisions.
 
 | Label | When |
 |---|---|
@@ -108,10 +108,10 @@ Keywords: "Design discussion", "Investigate", "Explore options", "Identify what"
 "Measure", "Research".
 
 The clearest way to distinguish `kind/design` from `kind/feature`:
-- **`kind/feature`**: you could open a PR today — the *what* and *how* are known.
-- **`kind/design`**: a decision or investigation must happen first; a PR cannot be written yet.
+- **`kind/feature`**: the *what* and *how* are already clear enough to implement once a maintainer adds `ready-for-pr`.
+- **`kind/design`**: a decision or investigation must happen first before implementation can be scoped.
 
-When in doubt, ask: *"Could someone reasonably start coding this issue right now?"*
+When in doubt, ask: *"Is the design settled well enough that someone could implement this once approved?"*
 If yes → `kind/feature`. If no → `kind/design`.
 
 **4. Is it a code quality improvement with no behavior change?**

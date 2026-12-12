@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -111,8 +111,8 @@ func (s *Server) MintActorCertificate(_ context.Context, req *ateletpb.MintActor
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		URIs:         []*url.URL{id},
 	}
-	actor := &substratex509.ActorIdentity{Atespace: req.GetActorAtespace(), ActorName: req.GetActorName(), ActorUid: req.GetActorUid()}
-	if err := substratex509.AddActorIdentityToCertificate(actor, template); err != nil {
+	actor := &substratex509.WorkerForActorIdentity{Atespace: req.GetActorAtespace(), ActorName: req.GetActorName(), ActorUid: req.GetActorUid()}
+	if err := substratex509.AddWorkerForActorIdentityToCertificate(actor, template); err != nil {
 		return nil, err
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, s.ca, csr.PublicKey, s.caKey)

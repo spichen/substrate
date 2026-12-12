@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -31,18 +32,20 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 
+	"go.ate.dev/substrate/api/ateapi/v1"
+	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.ate.dev/substrate/internal/ateclient"
 	"go.ate.dev/substrate/internal/e2e"
 	"go.ate.dev/substrate/internal/portforward"
 	"go.ate.dev/substrate/internal/resources"
-	"go.ate.dev/substrate/pkg/api/v1alpha1"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 )
 
 const (
 	atenetRouterAppName = "atenet-router"
+	atenetEgressAppName = "atenet-egress"
 )
 
 func TestNetworkPolicyLifecycleAndReconciliation(t *testing.T) {
@@ -51,20 +54,20 @@ func TestNetworkPolicyLifecycleAndReconciliation(t *testing.T) {
 	clients := e2e.GetClients()
 
 	wpName := "test-wp-netpol"
-	wp := &v1alpha1.WorkerPool{
+	wp := &atev1.WorkerPool{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      wpName,
 			Namespace: nsObj.Name,
 		},
-		Spec: v1alpha1.WorkerPoolSpec{
+		Spec: atev1.WorkerPoolSpec{
 			Replicas:       1,
 			WorkerImage:    "worker:v1",
-			SandboxClasses: []v1alpha1.WorkerPoolSandboxClass{{Name: v1alpha1.SandboxClassGvisor}},
+			SandboxClasses: []atev1.WorkerPoolSandboxClass{{Name: atev1.SandboxClassGvisor}},
 		},
 	}
 
 	t.Logf("Creating WorkerPool %s/%s...", nsObj.Name, wpName)
-	if _, err := clients.SubstrateK8s.ApiV1alpha1().WorkerPools(nsObj.Name).Create(ctx, wp, metav1.CreateOptions{}); err != nil {
+	if _, err := clients.SubstrateK8s.AteV1().WorkerPools(nsObj.Name).Create(ctx, wp, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("failed to create WorkerPool: %v", err)
 	}
 
@@ -100,6 +103,12 @@ func TestNetworkPolicyLifecycleAndReconciliation(t *testing.T) {
 		t.Errorf("expected PodSelector match label ate.dev/worker-pool=%q, got %v", wpName, np.Spec.PodSelector.MatchLabels)
 	}
 
+	// Validate PolicyTypes
+	wantTypes := []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress}
+	if !slices.Equal(np.Spec.PolicyTypes, wantTypes) {
+		t.Errorf("expected PolicyTypes %v, got %v", wantTypes, np.Spec.PolicyTypes)
+	}
+
 	// Validate Ingress Rule
 	if len(np.Spec.Ingress) != 1 {
 		t.Fatalf("expected exactly 1 ingress rule, got %d", len(np.Spec.Ingress))
@@ -115,15 +124,42 @@ func TestNetworkPolicyLifecycleAndReconciliation(t *testing.T) {
 	if fromPeer.PodSelector == nil || fromPeer.PodSelector.MatchLabels["app"] != atenetRouterAppName {
 		t.Errorf("expected pod selector for %s, got %v", atenetRouterAppName, fromPeer.PodSelector)
 	}
+	checkPorts(t, "ingress", ingressRule.Ports,
+		portCheck{corev1.ProtocolTCP, 443},
+		portCheck{corev1.ProtocolTCP, 8443},
+	)
 
-	// Validate Egress Rule is unmanaged (empty)
-	if len(np.Spec.Egress) != 0 {
-		t.Errorf("expected Egress to be empty/unmanaged, got %v", np.Spec.Egress)
+	// Validate Egress Rules (atenet-egress on 443/8443 and DNS on UDP/TCP 53)
+	if len(np.Spec.Egress) != 2 {
+		t.Fatalf("expected exactly 2 egress rules, got %d: %v", len(np.Spec.Egress), np.Spec.Egress)
 	}
+	egressGW := np.Spec.Egress[0]
+	if len(egressGW.To) != 1 {
+		t.Fatalf("expected exactly 1 egress gateway peer, got %d", len(egressGW.To))
+	}
+	toPeer := egressGW.To[0]
+	if toPeer.NamespaceSelector == nil || toPeer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != e2e.SystemNamespace() {
+		t.Errorf("expected egress namespace selector for %s, got %v", e2e.SystemNamespace(), toPeer.NamespaceSelector)
+	}
+	if toPeer.PodSelector == nil || toPeer.PodSelector.MatchLabels["app"] != atenetEgressAppName {
+		t.Errorf("expected egress pod selector for %s, got %v", atenetEgressAppName, toPeer.PodSelector)
+	}
+	checkPorts(t, "egress gateway", egressGW.Ports,
+		portCheck{corev1.ProtocolTCP, 443},
+		portCheck{corev1.ProtocolTCP, 8443},
+	)
+	egressDNS := np.Spec.Egress[1]
+	if len(egressDNS.To) != 0 {
+		t.Errorf("expected DNS egress rule to allow any destination, got %v", egressDNS.To)
+	}
+	checkPorts(t, "egress DNS", egressDNS.Ports,
+		portCheck{corev1.ProtocolUDP, 53},
+		portCheck{corev1.ProtocolTCP, 53},
+	)
 
 	// Verify Garbage Collection upon deletion
 	t.Logf("Deleting WorkerPool %s/%s and verifying NetworkPolicy GC...", nsObj.Name, wpName)
-	if err := clients.SubstrateK8s.ApiV1alpha1().WorkerPools(nsObj.Name).Delete(ctx, wpName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+	if err := clients.SubstrateK8s.AteV1().WorkerPools(nsObj.Name).Delete(ctx, wpName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 		t.Fatalf("failed to delete WorkerPool: %v", err)
 	}
 
@@ -144,6 +180,24 @@ func TestNetworkPolicyLifecycleAndReconciliation(t *testing.T) {
 	t.Logf("NetworkPolicy %s was successfully garbage collected", expectedNpName)
 }
 
+type portCheck struct {
+	proto corev1.Protocol
+	port  int32
+}
+
+func checkPorts(t *testing.T, label string, got []networkingv1.NetworkPolicyPort, want ...portCheck) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Errorf("%s ports: got %d (%v), want %d", label, len(got), got, len(want))
+		return
+	}
+	for i, w := range want {
+		if got[i].Protocol == nil || *got[i].Protocol != w.proto || got[i].Port == nil || *got[i].Port != intstr.FromInt32(w.port) || got[i].EndPort != nil {
+			t.Errorf("%s port[%d]: got %v, want %s/%d", label, i, got[i], w.proto, w.port)
+		}
+	}
+}
+
 func TestNetworkPolicyDataPlaneEnforcement(t *testing.T) {
 	nsObj := e2e.CreateNamespace(t)
 	ctx := context.Background()
@@ -156,24 +210,24 @@ func TestNetworkPolicyDataPlaneEnforcement(t *testing.T) {
 	// Create and Resume Actor
 	actorName := "netpol-dataplane-" + nsObj.Name
 	t.Logf("Creating Actor %q in Atespace %q...", actorName, nsObj.Name)
-	if _, err := clients.SubstrateAPI.CreateActor(ctx, &ateapipb.CreateActorRequest{Actor: &ateapipb.Actor{
-		Metadata:      &ateapipb.ResourceMetadata{Atespace: nsObj.Name, Name: actorName},
+	if _, err := clients.SubstrateAPI.CreateActor(ctx, &ateapi.CreateActorRequest{Actor: &ateapi.Actor{
+		Metadata:      &ateapi.ResourceMetadata{Atespace: nsObj.Name, Name: actorName},
 		ActorTemplate: e2e.TemplateRef(at),
 	}}); err != nil {
 		t.Fatalf("failed to create Actor: %v", err)
 	}
 	defer func() {
-		_, _ = clients.SubstrateAPI.SuspendActor(ctx, &ateapipb.SuspendActorRequest{
-			Actor: &ateapipb.ObjectRef{Atespace: nsObj.Name, Name: actorName},
+		_, _ = clients.SubstrateAPI.SuspendActor(ctx, &ateapi.SuspendActorRequest{
+			Actor: &ateapi.ObjectRef{Atespace: nsObj.Name, Name: actorName},
 		})
-		_, _ = clients.SubstrateAPI.DeleteActor(ctx, &ateapipb.DeleteActorRequest{
-			Actor: &ateapipb.ObjectRef{Atespace: nsObj.Name, Name: actorName},
+		_, _ = clients.SubstrateAPI.DeleteActor(ctx, &ateapi.DeleteActorRequest{
+			Actor: &ateapi.ObjectRef{Atespace: nsObj.Name, Name: actorName},
 		})
 	}()
 
 	t.Logf("Resuming Actor %q...", actorName)
-	if _, err := e2e.ResumeActorAwaitCapacity(t, ctx, clients, &ateapipb.ResumeActorRequest{
-		Actor: &ateapipb.ObjectRef{Atespace: nsObj.Name, Name: actorName},
+	if _, err := e2e.ResumeActorAwaitCapacity(t, ctx, clients, &ateapi.ResumeActorRequest{
+		Actor: &ateapi.ObjectRef{Atespace: nsObj.Name, Name: actorName},
 	}); err != nil {
 		t.Fatalf("failed to resume Actor: %v", err)
 	}
@@ -355,7 +409,7 @@ func (c *probeClient) dial(t *testing.T, ctx context.Context, address string) di
 // the template. The template lives in an atespace named after the test's k8s
 // namespace, so its name needs no per-test suffix. SnapshotConfig is copied
 // from the source, as the CRD-era setup did.
-func setupDemoCounterTemplate(ctx context.Context, t *testing.T, clients *e2e.Clients, ns string) (string, *ateapipb.ActorTemplate) {
+func setupDemoCounterTemplate(ctx context.Context, t *testing.T, clients *e2e.Clients, ns string) (string, *ateapi.ActorTemplate) {
 	t.Helper()
 	const poolName = "counter"
 	at := e2e.CreateSubstrateCounterTemplate(ctx, t, clients, ns, e2e.SubstrateTemplateOptions{
@@ -372,10 +426,10 @@ func waitForActorRunning(ctx context.Context, t *testing.T, clients *e2e.Clients
 	t.Helper()
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := clients.SubstrateAPI.GetActor(ctx, &ateapipb.GetActorRequest{
-			Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
+		resp, err := clients.SubstrateAPI.GetActor(ctx, &ateapi.GetActorRequest{
+			Actor: &ateapi.ObjectRef{Atespace: atespace, Name: actorName},
 		})
-		if err == nil && resp.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_RUNNING {
+		if err == nil && resp.GetStatus().GetState() == ateapi.ActorState_ACTOR_STATE_RUNNING {
 			t.Logf("Actor %q reached RUNNING state", actorName)
 			return
 		}

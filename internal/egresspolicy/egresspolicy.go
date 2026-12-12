@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,13 +27,14 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/validate/content"
 
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
+	"go.ate.dev/substrate/api/ateapi/v1"
 )
 
 // Destination is what a request is going to, as far as the leg evaluating it
@@ -61,7 +62,10 @@ type Decision struct {
 	RuleIndex int
 	// Effects are the effects of the deciding rule, when it declares any.
 	// Nil otherwise.
-	Effects *ateapipb.HttpRuleEffects
+	Effects *ateapi.HttpRuleEffects
+	// TLSEffects are the deciding https rule's upstream TLS settings, when it
+	// declares any. Nil otherwise.
+	TLSEffects *ateapi.HttpsUpstreamTlsEffects
 }
 
 // Policy is an EgressPolicy with its patterns and ports parsed once, ready to
@@ -82,9 +86,10 @@ type compiledRule struct {
 	protocol protocol
 	patterns []HostnamePattern
 	// ports the rule names; anyPort when it names all of them.
-	ports   []uint16
-	anyPort bool
-	effects *ateapipb.HttpRuleEffects
+	ports      []uint16
+	anyPort    bool
+	effects    *ateapi.HttpRuleEffects
+	tlsEffects *ateapi.HttpsUpstreamTlsEffects
 }
 
 // Ports read for an http or https rule that names none. ateapi fills these
@@ -99,7 +104,7 @@ const (
 // same way, so nothing should fail here; an entry that does (an older
 // ateapi accepted it) is dropped and reported, which fails closed because it
 // only narrows an allow rule. The Policy is always usable.
-func Compile(policy *ateapipb.EgressPolicy) (*Policy, []error) {
+func Compile(policy *ateapi.EgressPolicy) (*Policy, []error) {
 	var errs []error
 	compiled := &Policy{}
 	for i, rule := range policy.GetRules() {
@@ -107,7 +112,7 @@ func Compile(policy *ateapipb.EgressPolicy) (*Policy, []error) {
 			cr          compiledRule
 			member      string
 			raw         []string
-			ports       *ateapipb.Ports
+			ports       *ateapi.Ports
 			defaultPort uint16
 		)
 		switch {
@@ -116,7 +121,7 @@ func Compile(policy *ateapipb.EgressPolicy) (*Policy, []error) {
 			member = "http"
 			raw, ports, defaultPort = rule.GetHttp().GetHostnames(), rule.GetHttp().GetPorts(), defaultHTTPPort
 		case rule.GetHttps() != nil:
-			cr.protocol, cr.effects = protocolHTTPS, rule.GetHttps().GetEffects()
+			cr.protocol, cr.effects, cr.tlsEffects = protocolHTTPS, rule.GetHttps().GetEffects(), rule.GetHttps().GetTlsEffects()
 			member = "https"
 			raw, ports, defaultPort = rule.GetHttps().GetHostnames(), rule.GetHttps().GetPorts(), defaultHTTPSPort
 		case rule.GetTlsPassthrough() != nil:
@@ -244,7 +249,7 @@ func (p *Policy) EvaluateRequest(dest Destination, decrypted bool) Decision {
 		}
 		rank := matchRank{name: name, port: rule.portRank()}
 		if best.RuleIndex == -1 || rank.beats(bestRank) {
-			best, bestRank = Decision{Allowed: true, RuleIndex: i, Effects: rule.effects}, rank
+			best, bestRank = Decision{Allowed: true, RuleIndex: i, Effects: rule.effects, TLSEffects: rule.tlsEffects}, rank
 		}
 	}
 	return best
@@ -405,6 +410,31 @@ func NormalizeHostname(raw string) (string, bool) {
 		return "", false
 	}
 	return name, true
+}
+
+// TokenURLDestination is the hostname and port a token exchange's token_url
+// names, the port defaulting to 443. The URL must be https with a DNS
+// hostname and no userinfo, query, or fragment.
+func TokenURLDestination(raw string) (Destination, bool) {
+	u, err := url.Parse(raw)
+	// ForceQuery and the '#' check catch an empty query or fragment, which
+	// url.Parse otherwise drops.
+	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.ContainsRune(raw, '#') {
+		return Destination{}, false
+	}
+	name, ok := NormalizeHostname(u.Hostname())
+	if !ok {
+		return Destination{}, false
+	}
+	port := defaultHTTPSPort
+	if p := u.Port(); p != "" {
+		n, err := strconv.ParseUint(p, 10, 16)
+		if err != nil || n == 0 {
+			return Destination{}, false
+		}
+		port = uint16(n)
+	}
+	return Destination{Hostname: name, Port: port}, true
 }
 
 // isHostname reports whether name is a lowercase DNS-1123 subdomain whose last

@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,6 +61,35 @@ func TestOnlySystemDeploysRecordTheirRun(t *testing.T) {
 	}
 }
 
+// The publish commands build and push without a cluster, so the release job
+// runs them with no kubeconfig. Every other command connects to one.
+func TestOnlyPublishSkipsTheCluster(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{path: "publish release-images", want: false},
+		{path: "publish release-binaries", want: false},
+		{path: "publish worker-images", want: false},
+		{path: "deploy ate-system", want: true},
+		{path: "delete ate-system", want: true},
+		{path: "setup csi", want: true},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			target, _, err := rootCmd.Find(strings.Fields(tc.path))
+			if err != nil {
+				t.Fatalf("Find(%q): %v", tc.path, err)
+			}
+			if target.CommandPath() != "ate-setup "+tc.path {
+				t.Fatalf("%q resolved to %q", tc.path, target.CommandPath())
+			}
+			if got := needsCluster(target); got != tc.want {
+				t.Errorf("needsCluster(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
 // Nothing is recorded before the configuration is resolved: a run that failed
 // parsing its flags has no settings to record, and reaching for them would
 // dereference nil.
@@ -91,9 +121,11 @@ func TestRecordRunWritesAParseableFile(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.SetResolved(r)
 
-	prevEnv, prevResolved := env, resolved
-	env, resolved = &steps.Env{Cfg: cfg}, r
-	t.Cleanup(func() { env, resolved = prevEnv, prevResolved })
+	prevEnv, prevResolved, prevInputVersion := env, resolved, inputSubstrateVersion
+	env, resolved, inputSubstrateVersion = &steps.Env{Cfg: cfg}, r, ""
+	t.Cleanup(func() {
+		env, resolved, inputSubstrateVersion = prevEnv, prevResolved, prevInputVersion
+	})
 
 	target, _, err := rootCmd.Find([]string{"deploy", "atenet"})
 	if err != nil {
@@ -150,6 +182,47 @@ func TestRecordRunWritesAFailureArtifact(t *testing.T) {
 	}
 	if installs, _ := filepath.Glob(filepath.Join(dir, "installs", "*.yaml")); len(installs) != 0 {
 		t.Errorf("a failed run wrote an install record: %v", installs)
+	}
+}
+
+func TestFailedRunKeepsRecordedSource(t *testing.T) {
+	t.Setenv("VERSION", "v1.3.0")
+	for _, hasEnv := range []bool{false, true} {
+		t.Run(fmt.Sprintf("environment=%t", hasEnv), func(t *testing.T) {
+			dir := t.TempDir()
+			r, err := config.Resolve(nil, config.ResolveOptions{Env: map[string]string{
+				"ATE_RECORD_DIR":  dir,
+				"KUBECTL_CONTEXT": "prod",
+			}})
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+
+			var runEnv *steps.Env
+			if hasEnv {
+				runEnv = &steps.Env{Cfg: &config.Config{}}
+			}
+			prevEnv, prevResolved, prevInputVersion := env, resolved, inputSubstrateVersion
+			env, resolved, inputSubstrateVersion = runEnv, r, "v1.2.3"
+			t.Cleanup(func() {
+				env, resolved, inputSubstrateVersion = prevEnv, prevResolved, prevInputVersion
+			})
+
+			target, _, _ := rootCmd.Find([]string{"deploy", "atenet"})
+			recordRun(target, errors.New("the install failed"))
+
+			failed, _ := filepath.Glob(filepath.Join(dir, "failed", "prod-*.yaml"))
+			if len(failed) != 1 {
+				t.Fatalf("%d failure artifacts, want 1", len(failed))
+			}
+			f, err := config.ParseFile(failed[0])
+			if err != nil {
+				t.Fatalf("ParseFile: %v", err)
+			}
+			if got := f.SubstrateVersion; got != "v1.2.3" {
+				t.Errorf("SubstrateVersion = %q, want v1.2.3", got)
+			}
+		})
 	}
 }
 

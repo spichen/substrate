@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,7 +22,8 @@ package main
 //   - process: for each UID, sync the pod, or remove its worker directory
 //     once the pod is gone
 //   - finish: forget the UID, or retry it with backoff, capped at
-//     syncMaxRetries while the pool's SandboxConfig is unresolved
+//     syncMaxRetries while the pool's SandboxConfig is unresolved, and
+//     emit a Warning Event on the pod when a sync fails
 //
 // worker_sandbox_versions.go builds the sandbox runtimes file for each
 // worker pod.
@@ -31,7 +32,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"math/rand/v2"
 	"os"
@@ -39,19 +39,23 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"golang.org/x/sync/singleflight"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 
+	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.ate.dev/substrate/cmd/atelet/internal/ateletpath"
 	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/resources"
-	"go.ate.dev/substrate/pkg/api/v1alpha1"
-	informersv1alpha1 "go.ate.dev/substrate/pkg/client/informers/externalversions/api/v1alpha1"
+	ateinformers "go.ate.dev/substrate/pkg/client/informers/externalversions/ate/v1"
 )
 
 // podUIDIndex indexes this node's worker pods by UID, the syncer's queue key.
@@ -87,33 +91,40 @@ const syncMaxJitter = 30 * time.Second
 // directory, since nothing enqueues the pod when those recover.
 const syncMaxRetries = 8
 
-// syncWorkers is how many goroutines drain the sync queue in run. More than
-// one keeps a slow asset fetch on one pod from blocking directory cleanup and
-// cached syncs for other pods on the node.
-const syncWorkers = 2
+const (
+	// eventReasonSandboxRuntimeSyncFailed is the reason of the Warning
+	// event emitted on a worker pod when its sandbox runtimes file cannot
+	// be synced (or is written without a restorable version).
+	eventReasonSandboxRuntimeSyncFailed = "SandboxRuntimeSyncFailed"
+	// eventActionSyncSandboxRuntimes is the action of events emitted while
+	// syncing a worker pod's sandbox runtimes file.
+	eventActionSyncSandboxRuntimes = "SyncSandboxRuntimes"
+	// maxEventNoteBytes is the events.k8s.io/v1 Note length limit (1 kB).
+	maxEventNoteBytes = 1024
+)
 
 // workerSandboxSyncer keeps a sandbox runtimes file in each local worker's
 // directory under workersDir: the runtimes of the enabled versions of the
-// SandboxConfig the worker's pool uses. It creates a worker's directory once
-// it writes the pod's file and removes it when the pod is gone.
+// SandboxConfig the worker's pool uses, with the default's assets linked
+// under the directory so they stay cached. It creates a worker's directory
+// when it first stages the pod's default and removes it when the pod is gone.
 type workerSandboxSyncer struct {
 	resolver *workerSandboxResolver
 	// index is told each pod's runtimes before its file is written, and
 	// what the pod advertises once it is.
 	index *runtimeIndex
-	// prewarm, if set, is handed each default runtime a pod's file
-	// advertises, with a directory under the pod's to link the assets into,
-	// so they are fetched before an actor asks for them and stay cached
-	// while none runs them.
-	prewarm runtimePrewarm
+	// recorder emits a Warning event on the worker pod when syncing its
+	// sandbox runtimes file fails.
+	recorder events.EventRecorder
 	// pods holds this node's worker pods, indexed by podUIDIndex.
 	pods   cache.Indexer
 	assets sandboxAssetFetcher
-	// scratchDir is where the runsc probe stages the binary it runs, read
-	// from ateletpath once here so a test can point a syncer elsewhere.
+	// scratchDir is where buildFile stages a restorable version's assets to
+	// verify them, and the runsc it probes for any version, read from
+	// ateletpath once here so a test can point a syncer elsewhere.
 	scratchDir string
 	// queue carries pod UIDs. A workqueue never hands the same key to two
-	// workers at once, so a pod's file is never written and its directory
+	// goroutines at once, so a pod's file is never written and its directory
 	// removed at the same time.
 	queue      workqueue.TypedRateLimitingInterface[string]
 	workersDir string // nodepath.WorkersDir(); a temp dir in tests
@@ -123,27 +134,41 @@ type workerSandboxSyncer struct {
 	// probeCPUIdentity is hardware.ProbeCPUIdentity. Overridable in tests.
 	probeCPUIdentity func() (vendor, model string, err error)
 	// runCPUFeatures is runRunscCPUFeatures. Overridable in tests.
-	runCPUFeatures func(ctx context.Context, runscPath string) ([]string, error)
-	// mu guards hostCPU and cpuFeatures across the syncWorkers in run:
-	// hostCPU is the probed host CPU identity, nil until a probe succeeds,
-	// and cpuFeatures the encoded cpu_features of each runsc binary by its
-	// gVisor asset's SHA256 digest. A binary is fetched and run once per
-	// digest, except that two workers meeting a digest before either has
-	// memoized it both probe it; the duplicate costs a fetch from the asset
-	// cache and a run of runsc, and both store the same mask.
-	mu          sync.Mutex
-	hostCPU     *cpuIdentity
+	runCPUFeatures func(ctx context.Context, runscPath string) (string, error)
+	// mu guards the fields below across concurrent per-pod sync goroutines
+	// in run.
+	mu sync.Mutex
+	// hostCPU is the probed host CPU identity, nil until a probe succeeds.
+	hostCPU *cpuIdentity
+	// cpuFeatures maps each gVisor asset SHA256 digest to its encoded
+	// cpu_features mask.
 	cpuFeatures map[string]string
+	// verifiedBundles holds bundle hashes whose assets have been verified in
+	// this atelet process.
+	verifiedBundles map[string]bool
+	// podCancel maps each currently syncing pod UID to its cancel function
+	// so pod deletion or a config change can unblock it.
+	podCancel map[string]context.CancelFunc
+
+	// probeSF deduplicates concurrent runCPUFeatures probes per gVisor
+	// asset SHA256 digest, and probeWG tracks in-flight probes so run
+	// waits for scratch cleanup on shutdown. stopCtx is canceled on
+	// shutdown to abort detached probe flights.
+	probeSF    singleflight.Group
+	probeWG    sync.WaitGroup
+	stopCtx    context.Context
+	cancelStop context.CancelFunc
 }
 
-func newWorkerSandboxSyncer(resolver *workerSandboxResolver, pods cache.Indexer, assets sandboxAssetFetcher, workersDir string, index *runtimeIndex, prewarm runtimePrewarm) *workerSandboxSyncer {
+func newWorkerSandboxSyncer(resolver *workerSandboxResolver, pods cache.Indexer, assets sandboxAssetFetcher, workersDir string, index *runtimeIndex, recorder events.EventRecorder) *workerSandboxSyncer {
+	stopCtx, cancelStop := context.WithCancel(context.Background())
 	return &workerSandboxSyncer{
 		resolver:   resolver,
 		pods:       pods,
 		assets:     assets,
 		scratchDir: ateletpath.SandboxAssetScratchDir,
 		index:      index,
-		prewarm:    prewarm,
+		recorder:   recorder,
 		// Backoff doubles from 1s for informer lag and unresolved pools, and
 		// caps at 5m where uncapped retries for transient asset fetch or probe
 		// failures stay until they recover.
@@ -155,22 +180,36 @@ func newWorkerSandboxSyncer(resolver *workerSandboxResolver, pods cache.Indexer,
 		probeCPUIdentity: hardware.ProbeCPUIdentity,
 		runCPUFeatures:   runRunscCPUFeatures,
 		cpuFeatures:      make(map[string]string),
+		verifiedBundles:  make(map[string]bool),
+		podCancel:        make(map[string]context.CancelFunc),
+		stopCtx:          stopCtx,
+		cancelStop:       cancelStop,
 	}
 }
 
-// runtimePrewarm is what the syncer asks of the runtime prewarmer: fetch a
-// default runtime and link its assets into the given directory.
-type runtimePrewarm interface {
-	enqueue(hash, dir string)
+func (s *workerSandboxSyncer) cancelPod(uid string) {
+	s.mu.Lock()
+	cancel := s.podCancel[uid]
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// sandboxAssetFetcher is the slice of Atelet the syncer needs. Staging
+// through the same method as the Run/Restore path keeps the fetches from
+// ever diverging on cache layout or validation.
+type sandboxAssetFetcher interface {
+	ensureSandboxAssets(ctx context.Context, rec *sandboxAssetsRecord, dstDir string) (map[string]string, error)
 }
 
 // defaultRuntimeDirsName is the directory under a worker's own that holds
 // one directory per default runtime the worker advertises, by bundle hash,
-// one per sandbox class, which the prewarmer links the runtime's assets
-// into. The links are what keeps the assets cached while no actor runs
-// them: the cache never evicts a linked entry. The syncer makes a runtime's
-// directory when the worker's file first advertises it as a default and
-// removes it when the file stops; they all go with the worker's directory.
+// one per sandbox class, which the build stages the runtime's assets into.
+// The links are what keeps the assets cached while no actor runs them: the
+// cache never evicts a linked entry. The build fills a runtime's directory
+// before the worker's file advertises it as a default, and the syncer
+// removes it once the file stops; they all go with the worker's directory.
 const defaultRuntimeDirsName = "default-runtime"
 
 // defaultRuntimeDir is the directory for the default runtime hash of the
@@ -179,17 +218,14 @@ func (s *workerSandboxSyncer) defaultRuntimeDir(uid, hash string) string {
 	return filepath.Join(s.podDir(uid), defaultRuntimeDirsName, strings.ReplaceAll(hash, ":", "-"))
 }
 
-// syncDefaultRuntimeDirs makes the worker pod's default-runtime directory
-// hold one directory per hash in defaults and nothing else: the others are
-// removed, which unlinks the runtimes the worker no longer advertises, and
-// the missing ones are created empty for the prewarmer to fill. Called
-// once the pod's file advertises defaults, so nothing it removes is a
-// runtime the worker still names.
-func (s *workerSandboxSyncer) syncDefaultRuntimeDirs(uid string, defaults []string) error {
+// pruneDefaultRuntimeDirs removes everything in the worker pod's
+// default-runtime directory but the directories of the hashes in defaults,
+// which unlinks the runtimes the worker no longer advertises as a default.
+// Called once the pod's file advertises defaults, each staged into its
+// directory by the build, so nothing it removes is a runtime the worker
+// still names.
+func (s *workerSandboxSyncer) pruneDefaultRuntimeDirs(uid string, defaults []string) error {
 	parent := filepath.Join(s.podDir(uid), defaultRuntimeDirsName)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return fmt.Errorf("while creating the worker's default runtime dir: %w", err)
-	}
 	want := make(map[string]bool, len(defaults))
 	for _, hash := range defaults {
 		want[filepath.Base(s.defaultRuntimeDir(uid, hash))] = true
@@ -203,11 +239,6 @@ func (s *workerSandboxSyncer) syncDefaultRuntimeDirs(uid string, defaults []stri
 			if err := os.RemoveAll(filepath.Join(parent, e.Name())); err != nil {
 				return fmt.Errorf("while removing a retired default runtime dir: %w", err)
 			}
-		}
-	}
-	for name := range want {
-		if err := os.Mkdir(filepath.Join(parent, name), 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("while creating a default runtime dir: %w", err)
 		}
 	}
 	return nil
@@ -225,7 +256,7 @@ func (s *workerSandboxSyncer) syncDefaultRuntimeDirs(uid string, defaults []stri
 // or a list/watch fails (e.g. Forbidden while an RBAC rollout lags the
 // binary), existing files and index entries stay as they are and only
 // changes wait.
-func startWorkerSandboxSyncer(ctx context.Context, pods coreinformers.PodInformer, workerPools informersv1alpha1.WorkerPoolInformer, configs informersv1alpha1.SandboxConfigInformer, assets sandboxAssetFetcher, workersDir string, index *runtimeIndex, prewarm runtimePrewarm) (*workerSandboxSyncer, error) {
+func startWorkerSandboxSyncer(ctx context.Context, pods coreinformers.PodInformer, workerPools ateinformers.WorkerPoolInformer, configs ateinformers.SandboxConfigInformer, assets sandboxAssetFetcher, workersDir string, index *runtimeIndex, recorder events.EventRecorder) (*workerSandboxSyncer, error) {
 	if err := pods.Informer().AddIndexers(cache.Indexers{podUIDIndex: func(obj any) ([]string, error) {
 		pod, ok := obj.(*corev1.Pod)
 		if !ok {
@@ -239,7 +270,7 @@ func startWorkerSandboxSyncer(ctx context.Context, pods coreinformers.PodInforme
 		workerPools: workerPools.Lister(),
 		configs:     configs.Lister(),
 	}
-	s := newWorkerSandboxSyncer(resolver, pods.Informer().GetIndexer(), assets, workersDir, index, prewarm)
+	s := newWorkerSandboxSyncer(resolver, pods.Informer().GetIndexer(), assets, workersDir, index, recorder)
 	if err := watch(ctx, "worker pod", pods.Informer(), s.podHandler()); err != nil {
 		return nil, err
 	}
@@ -269,19 +300,43 @@ func watch(ctx context.Context, kind string, inf cache.SharedIndexInformer, hand
 	return nil
 }
 
-// podHandler enqueues a pod when it is bound here and when it is gone. The
-// initial list replays every existing pod as an Add, so a restarted atelet
-// rewrites every file from current state.
+// podHandler enqueues a pod when it is bound here and when it is gone, and
+// cancels any in-flight sync when the pod begins terminating or is deleted so
+// a stalled download does not delay cleanup. The initial list replays every
+// existing pod as an Add, so a restarted atelet rewrites every file from
+// current state.
 func (s *workerSandboxSyncer) podHandler() cache.ResourceEventHandler {
-	enqueue := func(obj any) {
+	uidOf := func(obj any) (string, bool) {
 		if d, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 			obj = d.Obj
 		}
-		if pod, ok := obj.(*corev1.Pod); ok {
-			s.queue.Add(string(pod.UID))
+		pod, ok := obj.(*corev1.Pod)
+		if !ok {
+			return "", false
 		}
+		return string(pod.UID), true
 	}
-	return cache.ResourceEventHandlerFuncs{AddFunc: enqueue, DeleteFunc: enqueue}
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) {
+			if uid, ok := uidOf(obj); ok {
+				s.queue.Add(uid)
+			}
+		},
+		UpdateFunc: func(oldObj, newObj any) {
+			oldPod, oldOK := oldObj.(*corev1.Pod)
+			newPod, newOK := newObj.(*corev1.Pod)
+			if oldOK && newOK && oldPod.DeletionTimestamp == nil && newPod.DeletionTimestamp != nil {
+				s.cancelPod(string(newPod.UID))
+			}
+		},
+		DeleteFunc: func(obj any) {
+			if uid, ok := uidOf(obj); ok {
+				s.cancelPod(uid)
+				s.queue.Forget(uid)
+				s.queue.Add(uid)
+			}
+		},
+	}
 }
 
 // workerPoolHandler enqueues a pool's local pods when it appears and when the
@@ -289,13 +344,13 @@ func (s *workerSandboxSyncer) podHandler() cache.ResourceEventHandler {
 func (s *workerSandboxSyncer) workerPoolHandler() cache.ResourceEventHandler {
 	return cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
-			if pool, ok := obj.(*v1alpha1.WorkerPool); ok {
+			if pool, ok := obj.(*atev1.WorkerPool); ok {
 				s.enqueuePool(pool, 0)
 			}
 		},
 		UpdateFunc: func(oldObj, newObj any) {
-			oldPool, oldOK := oldObj.(*v1alpha1.WorkerPool)
-			newPool, newOK := newObj.(*v1alpha1.WorkerPool)
+			oldPool, oldOK := oldObj.(*atev1.WorkerPool)
+			newPool, newOK := newObj.(*atev1.WorkerPool)
 			if oldOK && newOK && oldPool.ResolvedSandboxConfig() != newPool.ResolvedSandboxConfig() {
 				s.enqueuePool(newPool, s.maxJitter)
 			}
@@ -306,7 +361,7 @@ func (s *workerSandboxSyncer) workerPoolHandler() cache.ResourceEventHandler {
 // sandboxConfigHandler enqueues the local pods of every pool that runs the
 // config, when it appears and when its spec changes.
 func (s *workerSandboxSyncer) sandboxConfigHandler() cache.ResourceEventHandler {
-	enqueue := func(cfg *v1alpha1.SandboxConfig) {
+	enqueue := func(cfg *atev1.SandboxConfig) {
 		pools, err := s.resolver.workerPools.List(labels.Everything())
 		if err != nil {
 			return
@@ -319,13 +374,13 @@ func (s *workerSandboxSyncer) sandboxConfigHandler() cache.ResourceEventHandler 
 	}
 	return cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
-			if cfg, ok := obj.(*v1alpha1.SandboxConfig); ok {
+			if cfg, ok := obj.(*atev1.SandboxConfig); ok {
 				enqueue(cfg)
 			}
 		},
 		UpdateFunc: func(oldObj, newObj any) {
-			oldCfg, oldOK := oldObj.(*v1alpha1.SandboxConfig)
-			newCfg, newOK := newObj.(*v1alpha1.SandboxConfig)
+			oldCfg, oldOK := oldObj.(*atev1.SandboxConfig)
+			newCfg, newOK := newObj.(*atev1.SandboxConfig)
 			// Generation moves on spec changes only.
 			if oldOK && newOK && oldCfg.Generation != newCfg.Generation {
 				enqueue(newCfg)
@@ -335,13 +390,15 @@ func (s *workerSandboxSyncer) sandboxConfigHandler() cache.ResourceEventHandler 
 }
 
 // enqueuePool enqueues every local worker pod of pool, each after a random
-// delay below maxDelay when it is not zero.
+// delay below maxDelay when it is not zero. It resets any prior rate-limit
+// backoff and cancels any in-flight sync for those pods so a changed config
+// does not inherit stale backoff or wait for a stalled download.
 //
 // A delayed pool has its runtimes registered first, so the index knows a
 // config's runtimes as soon as the listers do rather than once the files
 // are rewritten. A request for a runtime the index does not know fails the
 // actor, and the registration costs no IO.
-func (s *workerSandboxSyncer) enqueuePool(pool *v1alpha1.WorkerPool, maxDelay time.Duration) {
+func (s *workerSandboxSyncer) enqueuePool(pool *atev1.WorkerPool, maxDelay time.Duration) {
 	pods, err := corelisters.NewPodLister(s.pods).Pods(pool.Namespace).List(labels.SelectorFromSet(labels.Set{workerPoolLabel: pool.Name}))
 	if err != nil || len(pods) == 0 {
 		return
@@ -351,11 +408,14 @@ func (s *workerSandboxSyncer) enqueuePool(pool *v1alpha1.WorkerPool, maxDelay ti
 		s.registerAhead(pool)
 	}
 	for _, pod := range pods {
+		uid := string(pod.UID)
+		s.cancelPod(uid)
+		s.queue.Forget(uid)
 		if maxDelay > 0 {
-			s.queue.AddAfter(string(pod.UID), rand.N(maxDelay))
-			continue
+			s.queue.AddAfter(uid, rand.N(maxDelay))
+		} else {
+			s.queue.Add(uid)
 		}
-		s.queue.Add(string(pod.UID))
 	}
 }
 
@@ -364,7 +424,7 @@ func (s *workerSandboxSyncer) enqueuePool(pool *v1alpha1.WorkerPool, maxDelay ti
 // is cheap enough for an event handler. Only the hashes are registered; what
 // a pod advertises changes when its sync writes the file. A pool that does
 // not plan is left to the syncs, which report and retry it.
-func (s *workerSandboxSyncer) registerAhead(pool *v1alpha1.WorkerPool) {
+func (s *workerSandboxSyncer) registerAhead(pool *atev1.WorkerPool) {
 	plan, err := s.resolver.planPool(pool)
 	if err != nil {
 		return
@@ -404,14 +464,19 @@ func (s *workerSandboxSyncer) enqueueExistingDirs(ctx context.Context) {
 	}
 }
 
-// run drains the queue until ctx ends. It starts only once every cache in
-// synced has synced:
+// run drains the queue until ctx ends, dispatching one goroutine per popped
+// pod UID so a slow asset download or runsc probe on one pod never blocks
+// cached syncs or directory removals for other pods. The workqueue prevents
+// two goroutines from processing the same UID concurrently. It starts only
+// once every cache in synced has synced:
 //   - before the pod cache syncs, every pod looks gone
 //   - before the WorkerPool and SandboxConfig caches sync, no pod resolves
 //     and each sync would spend a retry
 func (s *workerSandboxSyncer) run(ctx context.Context, synced ...cache.InformerSynced) {
+	defer s.cancelStop()
 	go func() {
 		<-ctx.Done()
+		s.cancelStop()
 		s.queue.ShutDown()
 	}()
 	if !cache.WaitForCacheSync(ctx.Done(), synced...) {
@@ -419,27 +484,42 @@ func (s *workerSandboxSyncer) run(ctx context.Context, synced ...cache.InformerS
 	}
 	s.enqueueExistingDirs(ctx)
 	var wg sync.WaitGroup
-	for range syncWorkers {
+	for {
+		uid, shutdown := s.queue.Get()
+		if shutdown {
+			break
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for {
-				uid, shutdown := s.queue.Get()
-				if shutdown {
-					return
-				}
-				s.process(ctx, uid)
-			}
+			s.process(ctx, uid)
 		}()
 	}
 	wg.Wait()
+	s.probeWG.Wait()
 }
 
 // process brings the directory of the pod with the given UID up to date:
 // written from its pool's current config while the pod exists, removed once
 // it is gone.
 func (s *workerSandboxSyncer) process(ctx context.Context, uid string) {
+	// Keep queue.Done before the podCancel cleanup defer so LIFO deletes
+	// podCancel[uid] before the workqueue can dispatch uid again. Register
+	// podCancel[uid] before podByUID so a concurrent delete or termination
+	// update cannot slip between reading the indexer and registering cancel.
 	defer s.queue.Done(uid)
+	podCtx, cancel := context.WithCancel(ctx)
+	s.mu.Lock()
+	s.podCancel[uid] = cancel
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.podCancel, uid)
+		s.mu.Unlock()
+		cancel()
+	}()
+
+	var related k8sruntime.Object
 	pod, err := s.podByUID(uid)
 	switch {
 	case err != nil:
@@ -448,9 +528,15 @@ func (s *workerSandboxSyncer) process(ctx context.Context, uid string) {
 	case pod.DeletionTimestamp != nil:
 		// The Delete event removes the directory.
 	default:
-		err = s.syncPod(ctx, pod)
+		related, err = s.syncPod(podCtx, pod)
+		if err != nil && podCtx.Err() != nil && ctx.Err() == nil {
+			// The pod began terminating, was deleted, or changed config while
+			// syncing. Skip recording a failure or backing off; the handler
+			// already re-enqueued uid when needed.
+			return
+		}
 	}
-	s.finish(ctx, uid, err)
+	s.finish(ctx, pod, related, uid, err)
 }
 
 // podByUID returns the cached pod with the given UID, or nil if there is none.
@@ -471,30 +557,67 @@ func (s *workerSandboxSyncer) podByUID(uid string) (*corev1.Pod, error) {
 }
 
 // finish forgets uid on success or errPermanent, caps errUnresolved retries at
-// syncMaxRetries, and otherwise requeues with backoff without a retry cap. A
-// sync that fails before it writes leaves the existing file in place.
-func (s *workerSandboxSyncer) finish(ctx context.Context, uid string, err error) {
+// syncMaxRetries, and otherwise requeues with backoff without a retry cap. It
+// emits a Warning Event on pod for every failure except an unresolved pool
+// still being retried. A sync that fails before it writes leaves the existing
+// file in place.
+func (s *workerSandboxSyncer) finish(ctx context.Context, pod *corev1.Pod, related k8sruntime.Object, uid string, err error) {
 	switch {
 	case err == nil:
 		s.queue.Forget(uid)
 	case errors.Is(err, errPermanent):
 		slog.WarnContext(ctx, "Cannot sync worker sandbox runtimes; not retrying until the pool's SandboxConfig changes or atelet restarts", slog.String("pod_uid", uid), slog.Any("err", err))
+		s.recordSyncFailure(pod, related, err)
 		s.queue.Forget(uid)
 	case ctx.Err() != nil:
 		// Shutting down, not a sync failure.
 	case errors.Is(err, errIncomplete):
 		slog.WarnContext(ctx, "Worker sandbox runtimes file is missing a restorable version; will retry",
 			slog.String("pod_uid", uid), slog.Int("retries", s.queue.NumRequeues(uid)), slog.Any("err", err))
+		s.recordSyncFailure(pod, related, err)
 		s.queue.AddRateLimited(uid)
 	case s.queue.NumRequeues(uid) < syncMaxRetries || !errors.Is(err, errUnresolved):
 		slog.WarnContext(ctx, "Could not sync worker sandbox runtimes; will retry",
 			slog.String("pod_uid", uid), slog.Int("retries", s.queue.NumRequeues(uid)), slog.Any("err", err))
+		if !errors.Is(err, errUnresolved) {
+			s.recordSyncFailure(pod, related, err)
+		}
 		s.queue.AddRateLimited(uid)
 	default:
 		slog.WarnContext(ctx, "Could not sync worker sandbox runtimes; giving up until the pool's SandboxConfig changes or atelet restarts",
 			slog.String("pod_uid", uid), slog.Int("retries", syncMaxRetries), slog.Any("err", err))
+		s.recordSyncFailure(pod, related, err)
 		s.queue.Forget(uid)
 	}
+}
+
+// recordSyncFailure emits a Warning event on pod when a sync fails. The
+// broadcaster keys its series cache by (regarding, related, reason, action),
+// including both objects' ResourceVersion, so retries against the same pod and
+// SandboxConfig (or WorkerPool) revisions update the series count instead of
+// creating a new Event on each attempt, while a pod status update, config edit,
+// or config switch starts a new Event. A message that changes while both
+// ResourceVersions stay the same still joins the open series and keeps the
+// first attempt's Note.
+func (s *workerSandboxSyncer) recordSyncFailure(pod *corev1.Pod, related k8sruntime.Object, err error) {
+	if pod == nil {
+		return
+	}
+	s.recorder.Eventf(pod, related, corev1.EventTypeWarning, eventReasonSandboxRuntimeSyncFailed, eventActionSyncSandboxRuntimes, "%s", truncateEventNote(err.Error()))
+}
+
+// truncateEventNote caps msg at maxEventNoteBytes on a UTF-8 rune boundary,
+// ending a truncated message with "...".
+func truncateEventNote(msg string) string {
+	if len(msg) <= maxEventNoteBytes {
+		return msg
+	}
+	const ellipsis = "..."
+	cut := maxEventNoteBytes - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + ellipsis
 }
 
 func (s *workerSandboxSyncer) removeDir(ctx context.Context, uid string) error {

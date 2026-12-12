@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@ package router
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -46,11 +47,15 @@ import (
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	tracev3 "github.com/envoyproxy/go-control-plane/envoy/config/trace/v3"
 	streamaccesslogv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/stream/v3"
+	dynamicmodulesv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/dynamic_modules/v3"
 	setfilterstatecommonv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/common/set_filter_state/v3"
+	httpdynamicmodulesv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/dynamic_modules/v3"
 	extprocv3filter "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
+	headermutationv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_mutation/v3"
 	routerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
 	setfilterstatev3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/set_filter_state/v3"
 	originaldstv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/original_dst/v3"
+	networkdynamicmodulesv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/dynamic_modules/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	setfilterstatenetworkv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/set_filter_state/v3"
 	tcpproxyv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/tcp_proxy/v3"
@@ -124,6 +129,42 @@ const (
 	// httpExtProcFilterName is envoy.filters.http.ext_proc's own well-known
 	// name, used as the HttpFilter.Name in buildHcm.
 	httpExtProcFilterName = "envoy.filters.http.ext_proc"
+
+	// httpHeaderMutationFilterName is envoy.filters.http.header_mutation's
+	// well-known name, used in buildHcm to strip x-ate-not-delivered from
+	// upstream response trailers unconditionally (even with IngressCache off).
+	httpHeaderMutationFilterName = "envoy.filters.http.header_mutation"
+
+	// httpDynamicModulesFilterName is envoy.filters.http.dynamic_modules's
+	// well-known name, used as the HttpFilter.Name in buildHcm.
+	httpDynamicModulesFilterName = "envoy.filters.http.dynamic_modules"
+
+	// ingressCacheDynamicModuleName is the shared library and filter name for
+	// the ingress-cache dynamic module.
+	ingressCacheDynamicModuleName = "envoy_substrate_ingress_cache"
+
+	// networkDynamicModulesFilterName is envoy.filters.network.dynamic_modules's
+	// well-known name.
+	networkDynamicModulesFilterName = "envoy.filters.network.dynamic_modules"
+
+	// ingressCacheTunnelWatcherFilterName is the ingress-cache module's network
+	// filter. It marks cache entries from what happens to the CONNECT tunnels
+	// they route to, so the HTTP filter can tell a refused tunnel from one cut
+	// off mid-request. It must load from the same library as the HTTP filter,
+	// which shares its per-thread cache.
+	ingressCacheTunnelWatcherFilterName = "tunnel_watcher"
+
+	// DefaultIngressCacheTTL is --ingress-cache-ttl's default.
+	DefaultIngressCacheTTL = 5 * time.Second
+	// DefaultIngressCacheMaxCachedActors is --ingress-cache-max-cached-actors's default.
+	DefaultIngressCacheMaxCachedActors = 10000
+
+	// The ingress-cache dynamic module sets this dynamic metadata on a cache hit
+	// so route selection picks the route that disables ext_proc. Clients can't
+	// set dynamic metadata.
+	cacheHitMetadataNamespace = "ate.ingress_cache"
+	cacheHitMetadataKey       = "hit"
+	cacheHitMetadataValue     = "true"
 )
 
 // defaultExtProcMessageTimeout is Envoy's per-message ext_proc response timeout
@@ -252,6 +293,9 @@ type XdsServer struct {
 	upstreamTrustBundlePath      string
 	// upstreamConnect: see SetUpstreamConnect.
 	upstreamConnect bool
+	// ingressCache, ingressCacheConfig: see SetIngressCache.
+	ingressCache       bool
+	ingressCacheConfig IngressCacheConfig
 
 	// Downstream (client-facing) mTLS. Every TLS ingress listener requires a
 	// client certificate that chains to downstreamClientCAPath and carries
@@ -385,8 +429,8 @@ func (x *XdsServer) SetTlsConfig(httpsPort int, certPath string) {
 // SetDownstreamClientAuth makes every TLS ingress listener require a client
 // certificate signed by a CA in caPath whose URI SAN exactly matches one of
 // allowedSPIFFEIDs. Envoy enforces this during the handshake, so a rejected
-// client never reaches ext_proc. UpdateSnapshot fails if a TLS listener is
-// enabled without it.
+// client never reaches ext_proc. UpdateSnapshot serves no TLS listener when
+// allowedSPIFFEIDs is empty, and fails if one is enabled without caPath.
 func (x *XdsServer) SetDownstreamClientAuth(caPath string, allowedSPIFFEIDs []string) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -422,6 +466,56 @@ func (x *XdsServer) SetUpstreamConnect(enabled bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.upstreamConnect = enabled
+}
+
+// IngressCacheConfig is the ingress-cache filter's configuration.
+type IngressCacheConfig struct {
+	// TTL is how long a binding is served from the cache. It's a whole number
+	// of seconds.
+	TTL time.Duration
+	// MaxCachedActors is the most actors cached per Envoy worker thread. Each
+	// thread has its own cache.
+	MaxCachedActors int
+}
+
+// validate checks the flags cfg comes from.
+func (cfg IngressCacheConfig) validate() error {
+	if cfg.TTL < time.Second || cfg.TTL%time.Second != 0 {
+		return fmt.Errorf("--ingress-cache-ttl must be a whole number of seconds, at least 1s, got %s", cfg.TTL)
+	}
+	if cfg.MaxCachedActors < 1 {
+		return fmt.Errorf("--ingress-cache-max-cached-actors must be at least 1, got %d", cfg.MaxCachedActors)
+	}
+	return nil
+}
+
+// SetIngressCache installs the ingress-cache filter, configured by cfg, and,
+// for each workload route, a copy that matches the cache-hit dynamic metadata and skips
+// ext_proc. With upstream CONNECT it also installs the tunnel_watcher network
+// filter on actor_connect. When disabled, none of these exist, so every
+// request is resolved by ext_proc.
+func (x *XdsServer) SetIngressCache(enabled bool, cfg IngressCacheConfig) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.ingressCache = enabled
+	x.ingressCacheConfig = cfg
+}
+
+// ingressCacheFilterConfig is the ingress-cache module's JSON filter config
+// (Config in cmd/dataplane/envoy/dynamic-modules/ingress-cache/src/config.rs).
+// Envoy passes a StringValue to the module without the wrapper.
+func (x *XdsServer) ingressCacheFilterConfig() *anypb.Any {
+	cfg, err := json.Marshal(struct {
+		CacheTTLSeconds int64 `json:"cache_ttl_seconds"`
+		MaxCachedActors int   `json:"max_cached_actors"`
+	}{
+		CacheTTLSeconds: int64(x.ingressCacheConfig.TTL / time.Second),
+		MaxCachedActors: x.ingressCacheConfig.MaxCachedActors,
+	})
+	if err != nil {
+		panic(fmt.Sprintf("marshaling the ingress-cache filter config: %v", err))
+	}
+	return newAny(wrapperspb.String(string(cfg)))
 }
 
 // SetOtlpCollector enables Envoy-side tracing pointed at the OTLP gRPC
@@ -520,12 +614,15 @@ func (x *XdsServer) UpdateSnapshot() error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 
-	httpsEnabled := x.httpsPort > 0 && x.certPath != ""
+	// Without an allowlist no client may reach actors, so the TLS listeners
+	// are not served. Envoy skips the SAN check when there are no matchers.
+	clientsAllowed := len(x.downstreamAllowedSPIFFEIDs) > 0
+	httpsEnabled := x.httpsPort > 0 && x.certPath != "" && clientsAllowed
 	// The main_internal cluster and listener only exist to serve the CONNECT
 	// listener.
-	connectEnabled := x.connectTLSPort > 0 && x.certPath != ""
-	if (httpsEnabled || connectEnabled) && (x.downstreamClientCAPath == "" || len(x.downstreamAllowedSPIFFEIDs) == 0) {
-		return fmt.Errorf("TLS ingress listeners need client authentication: call SetDownstreamClientAuth")
+	connectEnabled := x.connectTLSPort > 0 && x.certPath != "" && clientsAllowed
+	if (httpsEnabled || connectEnabled) && x.downstreamClientCAPath == "" {
+		return fmt.Errorf("TLS ingress listeners need a client CA: call SetDownstreamClientAuth")
 	}
 
 	x.versionCount++
@@ -551,15 +648,16 @@ func (x *XdsServer) UpdateSnapshot() error {
 		clusters = append(clusters, x.buildOtlpCollectorCluster())
 	}
 
-	// Routes
-	routes := []types.Resource{
-		x.buildRoutes(),
+	// Routes. Only the HTTPS and main_internal listeners reference them.
+	var routes []types.Resource
+	if httpsEnabled || connectEnabled {
+		routes = append(routes, x.buildRoutes())
 	}
 
 	// Listeners
 	var listeners []types.Resource
 	if x.upstreamConnect {
-		listeners = append(listeners, buildActorConnectListener())
+		listeners = append(listeners, buildActorConnectListener(x.ingressCache))
 	}
 	if connectEnabled {
 		listeners = append(listeners, x.buildMainInternalListener())
@@ -874,8 +972,9 @@ func (x *XdsServer) buildMainInternalCluster() *clusterv3.Cluster {
 // the shared upstream transport socket (SPIFFE URI validation).
 func (x *XdsServer) buildOriginalDstCluster() *clusterv3.Cluster {
 	cluster := &clusterv3.Cluster{
-		Name:           OriginalDstClusterName,
-		ConnectTimeout: durationpb.New(5 * time.Second),
+		Name:               OriginalDstClusterName,
+		ConnectTimeout:     durationpb.New(5 * time.Second),
+		UpstreamBindConfig: notSentLowatBindConfig(),
 		ClusterDiscoveryType: &clusterv3.Cluster_Type{
 			Type: clusterv3.Cluster_ORIGINAL_DST,
 		},
@@ -969,8 +1068,9 @@ func buildActorTunnelCluster(name string, http2 bool) *clusterv3.Cluster {
 // connection.
 func (x *XdsServer) buildActorConnectCluster() *clusterv3.Cluster {
 	return &clusterv3.Cluster{
-		Name:           ActorConnectName,
-		ConnectTimeout: durationpb.New(5 * time.Second),
+		Name:               ActorConnectName,
+		ConnectTimeout:     durationpb.New(5 * time.Second),
+		UpstreamBindConfig: notSentLowatBindConfig(),
 		ClusterDiscoveryType: &clusterv3.Cluster_Type{
 			Type: clusterv3.Cluster_ORIGINAL_DST,
 		},
@@ -1008,28 +1108,30 @@ func (x *XdsServer) buildRoutes() *routev3.RouteConfiguration {
 	if x.upstreamConnect {
 		routes = x.buildActorTunnelRoutes()
 	} else {
-		routes = []*routev3.Route{
-			{
-				Match: &routev3.RouteMatch{
-					PathSpecifier: &routev3.RouteMatch_Prefix{
-						Prefix: "/",
-					},
-				},
-				Action: &routev3.Route_Route{
-					Route: x.workloadRouteAction(OriginalDstClusterName),
-				},
-				RequestHeadersToAdd: []*corev3.HeaderValueOption{
-					{
-						Header: &corev3.HeaderValue{
-							Key: atunnelingress.TargetPortHeader,
-							Value: fmt.Sprintf("%%DYNAMIC_METADATA(%s:%s)%%",
-								ingress.OriginalDstMetadataKey, ingress.OriginalDstPortKey),
-						},
-						AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
-					},
+		routes = x.withCachedRoute(&routev3.Route{
+			Match: &routev3.RouteMatch{
+				PathSpecifier: &routev3.RouteMatch_Prefix{
+					Prefix: "/",
 				},
 			},
-		}
+			Action: &routev3.Route_Route{
+				Route: x.workloadRouteAction(OriginalDstClusterName),
+			},
+			RequestHeadersToAdd: []*corev3.HeaderValueOption{
+				{
+					Header: &corev3.HeaderValue{
+						Key: atunnelingress.TargetPortHeader,
+						Value: fmt.Sprintf("%%DYNAMIC_METADATA(%s:%s)%%",
+							ingress.OriginalDstMetadataKey, ingress.OriginalDstPortKey),
+					},
+					AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+				},
+			},
+			RequestHeadersToRemove: []string{atenet.NoRouterReplayHeader},
+			// Strips the actor's header. The ingress-cache filter sets its own
+			// after the router has applied this.
+			ResponseHeadersToRemove: []string{atenet.NotDeliveredHeader},
+		})
 	}
 	return &routev3.RouteConfiguration{
 		Name: RouteName,
@@ -1041,6 +1143,37 @@ func (x *XdsServer) buildRoutes() *routev3.RouteConfiguration {
 			},
 		},
 	}
+}
+
+// withCachedRoute returns a pair of routes: a copy of r that matches the
+// cache-hit dynamic metadata and disables ext_proc, followed by r itself.
+// Without the ingress cache it returns r alone, so no route skips ext_proc.
+func (x *XdsServer) withCachedRoute(r *routev3.Route) []*routev3.Route {
+	if !x.ingressCache {
+		return []*routev3.Route{r}
+	}
+	cached := proto.Clone(r).(*routev3.Route)
+	cached.Match.DynamicMetadata = []*matcherv3.MetadataMatcher{{
+		Filter: cacheHitMetadataNamespace,
+		Path: []*matcherv3.MetadataMatcher_PathSegment{{
+			Segment: &matcherv3.MetadataMatcher_PathSegment_Key{Key: cacheHitMetadataKey},
+		}},
+		Value: &matcherv3.ValueMatcher{
+			MatchPattern: &matcherv3.ValueMatcher_StringMatch{
+				StringMatch: &matcherv3.StringMatcher{
+					MatchPattern: &matcherv3.StringMatcher_Exact{Exact: cacheHitMetadataValue},
+				},
+			},
+		},
+	}}
+	cached.TypedPerFilterConfig = map[string]*anypb.Any{
+		httpExtProcFilterName: newAny(&extprocv3filter.ExtProcPerRoute{
+			Override: &extprocv3filter.ExtProcPerRoute_Disabled{
+				Disabled: true,
+			},
+		}),
+	}
+	return []*routev3.Route{cached, r}
 }
 
 func (x *XdsServer) workloadRouteAction(cluster string) *routev3.RouteAction {
@@ -1075,8 +1208,12 @@ func (x *XdsServer) buildActorTunnelRoutes() []*routev3.Route {
 			Action: &routev3.Route_Route{
 				Route: x.workloadRouteAction(cluster),
 			},
-			// Nothing past this point strips it before the actor.
-			RequestHeadersToRemove: []string{atenet.TargetActorHeader},
+			// Nothing past this point strips these before the actor.
+			RequestHeadersToRemove: []string{atenet.TargetActorHeader, atenet.NoRouterReplayHeader},
+			// atunnel relays tunneled responses as raw bytes and can't strip
+			// these headers. Its own rejections fail the CONNECT directly and
+			// never reach this route.
+			ResponseHeadersToRemove: []string{atunnelingress.StaleAssignmentHeader, atenet.NotDeliveredHeader},
 		}
 	}
 	grpcHeaders := []*routev3.HeaderMatcher{
@@ -1099,10 +1236,8 @@ func (x *XdsServer) buildActorTunnelRoutes() []*routev3.Route {
 			},
 		},
 	}
-	return []*routev3.Route{
-		route(ActorTunnelHTTP2ClusterName, grpcHeaders...),
-		route(ActorTunnelHTTP1ClusterName),
-	}
+	routes := x.withCachedRoute(route(ActorTunnelHTTP2ClusterName, grpcHeaders...))
+	return append(routes, x.withCachedRoute(route(ActorTunnelHTTP1ClusterName))...)
 }
 
 func (x *XdsServer) buildMainInternalListener() *listenerv3.Listener {
@@ -1220,11 +1355,36 @@ func workerIdentityFilterStateFilter() *hcmv3.HttpFilter {
 	)
 }
 
+// notDeliveredTrailerStripFilter strips x-ate-not-delivered from upstream
+// HTTP/2 response trailers unconditionally (even with IngressCache disabled),
+// since Route.ResponseHeadersToRemove only covers response headers. Placed
+// between the ingress-cache filter and ext_proc so on the encode path it runs
+// before the ingress-cache filter (leaving the filter's own header intact).
+func notDeliveredTrailerStripFilter() *hcmv3.HttpFilter {
+	return &hcmv3.HttpFilter{
+		Name: httpHeaderMutationFilterName,
+		ConfigType: &hcmv3.HttpFilter_TypedConfig{
+			TypedConfig: newAny(&headermutationv3.HeaderMutation{
+				Mutations: &headermutationv3.Mutations{
+					ResponseTrailersMutations: []*mutationrulesv3.HeaderMutation{
+						{
+							Action: &mutationrulesv3.HeaderMutation_Remove{
+								Remove: atenet.NotDeliveredHeader,
+							},
+						},
+					},
+				},
+			}),
+		},
+	}
+}
+
 // buildActorConnectListener turns each connection from an actor_tunnel cluster
 // into a CONNECT to atunnel, which takes the port from the authority and
-// ignores the host.
-func buildActorConnectListener() *listenerv3.Listener {
-	return &listenerv3.Listener{
+// ignores the host. With ingressCache, the tunnel_watcher network filter
+// runs ahead of tcp_proxy.
+func buildActorConnectListener(ingressCache bool) *listenerv3.Listener {
+	listener := &listenerv3.Listener{
 		Name: ActorConnectName,
 		ListenerSpecifier: &listenerv3.Listener_InternalListener{
 			InternalListener: &listenerv3.Listener_InternalListenerConfig{},
@@ -1278,6 +1438,29 @@ func buildActorConnectListener() *listenerv3.Listener {
 					},
 				},
 			},
+		},
+	}
+	if ingressCache {
+		chain := listener.GetFilterChains()[0]
+		proxy := chain.Filters[len(chain.Filters)-1]
+		chain.Filters = append(chain.Filters[:len(chain.Filters)-1], ingressCacheTunnelWatcherFilter(), proxy)
+	}
+	return listener
+}
+
+// ingressCacheTunnelWatcherFilter is the ingress-cache module's network filter for
+// actor_connect. It must run ahead of tcp_proxy to see the tunnel close; see
+// ingressCacheTunnelWatcherFilterName.
+func ingressCacheTunnelWatcherFilter() *listenerv3.Filter {
+	return &listenerv3.Filter{
+		Name: networkDynamicModulesFilterName,
+		ConfigType: &listenerv3.Filter_TypedConfig{
+			TypedConfig: newAny(&networkdynamicmodulesv3.DynamicModuleNetworkFilter{
+				DynamicModuleConfig: &dynamicmodulesv3.DynamicModuleConfig{
+					Name: ingressCacheDynamicModuleName,
+				},
+				FilterName: ingressCacheTunnelWatcherFilterName,
+			}),
 		},
 	}
 }
@@ -1406,12 +1589,29 @@ func (x *XdsServer) buildHcm(statPrefix string, captureActorRouting bool) *anypb
 	if captureActorRouting {
 		httpFilters = append(httpFilters, actorRoutingFilterStateFilter(false))
 	}
-	httpFilters = append(httpFilters, &hcmv3.HttpFilter{
-		Name: httpExtProcFilterName,
-		ConfigType: &hcmv3.HttpFilter_TypedConfig{
-			TypedConfig: extProcConfig,
+	if x.ingressCache {
+		httpFilters = append(httpFilters, &hcmv3.HttpFilter{
+			Name: httpDynamicModulesFilterName,
+			ConfigType: &hcmv3.HttpFilter_TypedConfig{
+				TypedConfig: newAny(&httpdynamicmodulesv3.DynamicModuleFilter{
+					DynamicModuleConfig: &dynamicmodulesv3.DynamicModuleConfig{
+						Name: ingressCacheDynamicModuleName,
+					},
+					FilterName:   ingressCacheDynamicModuleName,
+					FilterConfig: x.ingressCacheFilterConfig(),
+				}),
+			},
+		})
+	}
+	httpFilters = append(httpFilters,
+		notDeliveredTrailerStripFilter(),
+		&hcmv3.HttpFilter{
+			Name: httpExtProcFilterName,
+			ConfigType: &hcmv3.HttpFilter_TypedConfig{
+				TypedConfig: extProcConfig,
+			},
 		},
-	})
+	)
 	if x.upstreamConnect {
 		httpFilters = append(httpFilters, actorTunnelFilterStateFilter())
 	}
@@ -1568,7 +1768,8 @@ func (x *XdsServer) buildHttpsListener() *listenerv3.Listener {
 	alpn := []string{"h2", "http/1.1"}
 
 	return &listenerv3.Listener{
-		Name: IngressHTTPSListener,
+		Name:          IngressHTTPSListener,
+		SocketOptions: notSentLowatSocketOptions(),
 		Address: &corev3.Address{
 			Address: &corev3.Address_SocketAddress{
 				SocketAddress: &corev3.SocketAddress{
@@ -1603,7 +1804,8 @@ func (x *XdsServer) buildConnectTerminateTLSListener() *listenerv3.Listener {
 	hcm := x.buildConnectTerminateHCM("connect_terminate_tls")
 
 	return &listenerv3.Listener{
-		Name: "connect_terminate_tls",
+		Name:          "connect_terminate_tls",
+		SocketOptions: notSentLowatSocketOptions(),
 		Address: &corev3.Address{
 			Address: &corev3.Address_SocketAddress{
 				SocketAddress: &corev3.SocketAddress{

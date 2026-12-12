@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,11 +22,13 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/testing/protocmp"
 
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/ateletauth/ateletauthtest"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store/storetest"
 	"go.ate.dev/substrate/internal/apierror"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
+	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/resources"
 )
 
 const (
@@ -37,14 +39,14 @@ const (
 // seedHostedActor stores an actor assigned to workerName, as the placement
 // path leaves one that is RUNNING. An empty workerName seeds an actor with no
 // assignment at all, which is how a SUSPENDED or CRASHED one looks.
-func seedHostedActor(t *testing.T, st store.Interface, workerName string) *ateapipb.Actor {
+func seedHostedActor(t *testing.T, st store.Interface, workerName string) *ateapi.Actor {
 	t.Helper()
-	actorStatus := &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED}
+	actorStatus := &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED}
 	if workerName != "" {
-		actorStatus = &ateapipb.ActorStatus{
-			State: ateapipb.ActorState_ACTOR_STATE_RUNNING,
-			WorkerAssignment: &ateapipb.WorkerAssignment{
-				Worker:          &ateapipb.ObjectRef{Name: workerName},
+		actorStatus = &ateapi.ActorStatus{
+			State: ateapi.ActorState_ACTOR_STATE_RUNNING,
+			WorkerAssignment: &ateapi.WorkerAssignment{
+				Worker:          &ateapi.ObjectRef{Name: workerName},
 				WorkerNamespace: "ate-system",
 				WorkerPool:      "pool-1",
 				WorkerPod:       "worker-pod-1",
@@ -52,16 +54,16 @@ func seedHostedActor(t *testing.T, st store.Interface, workerName string) *ateap
 			},
 		}
 	}
-	return storetest.MustCreateActor(t, context.Background(), st, &ateapipb.Actor{
-		Metadata: &ateapipb.ResourceMetadata{Atespace: suspendAtespace, Name: suspendActor},
+	return storetest.MustCreateActor(t, context.Background(), st, &ateapi.Actor{
+		Metadata: &ateapi.ResourceMetadata{Atespace: suspendAtespace, Name: suspendActor},
 		Status:   actorStatus,
 	})
 }
 
-func suspendRequest(actorUID string) *ateapipb.RequestActorSuspendRequest {
-	return &ateapipb.RequestActorSuspendRequest{
-		Worker:   &ateapipb.ObjectRef{Name: testWorkerName},
-		Actor:    &ateapipb.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
+func suspendRequest(actorUID string) *ateapi.RequestActorSuspendRequest {
+	return &ateapi.RequestActorSuspendRequest{
+		Worker:   &ateapi.ObjectRef{Name: testWorkerName},
+		Actor:    &ateapi.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
 		ActorUid: actorUID,
 	}
 }
@@ -71,14 +73,14 @@ func suspendRequest(actorUID string) *ateapipb.RequestActorSuspendRequest {
 func TestRequestActorSuspend(t *testing.T) {
 	st, cleanup := storetest.SetupTestStore(t)
 	defer cleanup()
-	seedReportedWorker(t, st, testNode, &ateapipb.WorkerResources{Actors: 1})
+	seedReportedWorker(t, st, testNode, &ateapi.WorkerResources{Actors: 1})
 	actor := seedHostedActor(t, st, testWorkerName)
-	suspended := &ateapipb.Actor{
+	suspended := &ateapi.Actor{
 		Metadata: actor.GetMetadata(),
-		Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
+		Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
 	}
-	control := &fakeControl{resp: &ateapipb.SuspendActorResponse{Actor: suspended}}
-	s := New(st, control, testAteletSPIFFEID, nil, "", nil)
+	control := &fakeControl{resp: &ateapi.SuspendActorResponse{Actor: suspended}}
+	s := New(st, control, testAteletSPIFFEID, nil, "", nil, preview.NewForTest(t))
 
 	got, err := s.RequestActorSuspend(
 		ateletauthtest.ContextWith(ateletauthtest.CertOn(t, testNode)),
@@ -86,8 +88,9 @@ func TestRequestActorSuspend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RequestActorSuspend() failed: %v", err)
 	}
-	want := []*ateapipb.SuspendActorRequest{{
-		Actor: &ateapipb.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
+	want := []*ateapi.SuspendActorRequest{{
+		Actor:   &ateapi.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
+		Options: &ateapi.SuspendOptions{Uid: actor.GetMetadata().GetUid(), Version: actor.GetMetadata().GetVersion()},
 	}}
 	if diff := cmp.Diff(want, control.calls, protocmp.Transform()); diff != "" {
 		t.Errorf("suspend calls mismatch (-want +got):\n%s", diff)
@@ -123,10 +126,10 @@ func TestRequestActorSuspend_OnlyForHostedActors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			st, cleanup := storetest.SetupTestStore(t)
 			defer cleanup()
-			seedReportedWorker(t, st, testNode, &ateapipb.WorkerResources{Actors: 1})
+			seedReportedWorker(t, st, testNode, &ateapi.WorkerResources{Actors: 1})
 			actor := seedHostedActor(t, st, tc.assignedWorker)
 			control := &fakeControl{}
-			s := New(st, control, testAteletSPIFFEID, nil, "", nil)
+			s := New(st, control, testAteletSPIFFEID, nil, "", nil, preview.NewForTest(t))
 
 			uid := tc.requestedUID
 			if uid == "" {
@@ -148,50 +151,50 @@ func TestRequestActorSuspend_OnlyForHostedActors(t *testing.T) {
 func TestRequestActorSuspend_Errors(t *testing.T) {
 	st, cleanup := storetest.SetupTestStore(t)
 	defer cleanup()
-	seedReportedWorker(t, st, testNode, &ateapipb.WorkerResources{Actors: 1})
+	seedReportedWorker(t, st, testNode, &ateapi.WorkerResources{Actors: 1})
 	actor := seedHostedActor(t, st, testWorkerName)
 	uid := actor.GetMetadata().GetUid()
 	control := &fakeControl{}
-	s := New(st, control, testAteletSPIFFEID, nil, "", nil)
+	s := New(st, control, testAteletSPIFFEID, nil, "", nil, preview.NewForTest(t))
 	authed := ateletauthtest.ContextWith(ateletauthtest.CertOn(t, testNode))
 
 	tests := []struct {
 		name string
 		ctx  context.Context
-		req  *ateapipb.RequestActorSuspendRequest
+		req  *ateapi.RequestActorSuspendRequest
 		want codes.Code
 	}{
 		{"unauthenticated", ateletauthtest.ContextWith(nil), suspendRequest(uid), codes.Unauthenticated},
-		{"no worker ref", authed, &ateapipb.RequestActorSuspendRequest{
-			Actor:    &ateapipb.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
+		{"no worker ref", authed, &ateapi.RequestActorSuspendRequest{
+			Actor:    &ateapi.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
 			ActorUid: uid,
 		}, codes.InvalidArgument},
-		{"atespaced worker ref", authed, &ateapipb.RequestActorSuspendRequest{
-			Worker:   &ateapipb.ObjectRef{Atespace: suspendAtespace, Name: testWorkerName},
-			Actor:    &ateapipb.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
+		{"atespaced worker ref", authed, &ateapi.RequestActorSuspendRequest{
+			Worker:   &ateapi.ObjectRef{Atespace: suspendAtespace, Name: testWorkerName},
+			Actor:    &ateapi.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
 			ActorUid: uid,
 		}, codes.InvalidArgument},
-		{"no actor ref", authed, &ateapipb.RequestActorSuspendRequest{
-			Worker:   &ateapipb.ObjectRef{Name: testWorkerName},
+		{"no actor ref", authed, &ateapi.RequestActorSuspendRequest{
+			Worker:   &ateapi.ObjectRef{Name: testWorkerName},
 			ActorUid: uid,
 		}, codes.InvalidArgument},
-		{"actor ref without atespace", authed, &ateapipb.RequestActorSuspendRequest{
-			Worker:   &ateapipb.ObjectRef{Name: testWorkerName},
-			Actor:    &ateapipb.ObjectRef{Name: suspendActor},
+		{"actor ref without atespace", authed, &ateapi.RequestActorSuspendRequest{
+			Worker:   &ateapi.ObjectRef{Name: testWorkerName},
+			Actor:    &ateapi.ObjectRef{Name: suspendActor},
 			ActorUid: uid,
 		}, codes.InvalidArgument},
 		// Without a UID the request could outlive the actor it was made about
 		// and suspend whatever took its name, so an absent one is refused
 		// rather than treated as "whichever is there now".
 		{"no actor uid", authed, suspendRequest(""), codes.InvalidArgument},
-		{"absent worker", authed, &ateapipb.RequestActorSuspendRequest{
-			Worker:   &ateapipb.ObjectRef{Name: "5c7e2a91-3d4b-4f60-8a1c-2e9b7d0f4a63"},
-			Actor:    &ateapipb.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
+		{"absent worker", authed, &ateapi.RequestActorSuspendRequest{
+			Worker:   &ateapi.ObjectRef{Name: "5c7e2a91-3d4b-4f60-8a1c-2e9b7d0f4a63"},
+			Actor:    &ateapi.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
 			ActorUid: uid,
 		}, codes.NotFound},
-		{"absent actor", authed, &ateapipb.RequestActorSuspendRequest{
-			Worker:   &ateapipb.ObjectRef{Name: testWorkerName},
-			Actor:    &ateapipb.ObjectRef{Atespace: suspendAtespace, Name: "no-such-actor"},
+		{"absent actor", authed, &ateapi.RequestActorSuspendRequest{
+			Worker:   &ateapi.ObjectRef{Name: testWorkerName},
+			Actor:    &ateapi.ObjectRef{Atespace: suspendAtespace, Name: "no-such-actor"},
 			ActorUid: uid,
 		}, codes.NotFound},
 	}
@@ -210,19 +213,51 @@ func TestRequestActorSuspend_Errors(t *testing.T) {
 
 // The suspend is a proposal, and the control plane's refusal is the answer: a
 // request that loses a race to a resume, suspend, or delete comes back as what
-// the workflow said, not as something the worker has to interpret.
+// the workflow said, not as something the worker has to interpret. The
+// exception is an Actor the caller no longer hosts, which is NotFound as
+// before the suspend.
 func TestRequestActorSuspend_PassesThroughTheWorkflowsRefusal(t *testing.T) {
-	st, cleanup := storetest.SetupTestStore(t)
-	defer cleanup()
-	seedReportedWorker(t, st, testNode, &ateapipb.WorkerResources{Actors: 1})
-	actor := seedHostedActor(t, st, testWorkerName)
-	control := &fakeControl{err: apierror.FailedPrecondition("Actor is RESUMING")}
-	s := New(st, control, testAteletSPIFFEID, nil, "", nil)
+	tests := []struct {
+		name       string
+		controlErr error
+		recreate   bool
+		want       codes.Code
+	}{
+		{name: "refused", controlErr: apierror.FailedPrecondition("Actor is RESUMING"), want: codes.FailedPrecondition},
+		{name: "lease contention", controlErr: apierror.Aborted("concurrent update conflict, please retry"), want: codes.Aborted},
+		{name: "actor recreated", controlErr: apierror.Aborted("Actor does not have uid"), recreate: true, want: codes.NotFound},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, cleanup := storetest.SetupTestStore(t)
+			defer cleanup()
+			seedReportedWorker(t, st, testNode, &ateapi.WorkerResources{Actors: 1})
+			actor := seedHostedActor(t, st, testWorkerName)
+			control := &fakeControl{err: tc.controlErr}
+			if tc.recreate {
+				control.onSuspend = func() {
+					// The store deletes only an Actor with no assignment.
+					if _, err := st.UpdateActor(ctx, resources.ActorRefFromActor(actor), store.PreconditionFrom(actor), func(a *ateapi.Actor) error {
+						a.Status = &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED}
+						return nil
+					}); err != nil {
+						t.Fatalf("UpdateActor() failed: %v", err)
+					}
+					if _, err := st.DeleteActor(ctx, resources.ActorRefFromActor(actor), store.Precondition{}); err != nil {
+						t.Fatalf("DeleteActor() failed: %v", err)
+					}
+					seedHostedActor(t, st, testWorkerName)
+				}
+			}
+			s := New(st, control, testAteletSPIFFEID, nil, "", nil, preview.NewForTest(t))
 
-	_, err := s.RequestActorSuspend(
-		ateletauthtest.ContextWith(ateletauthtest.CertOn(t, testNode)),
-		suspendRequest(actor.GetMetadata().GetUid()))
-	if got := apierror.Code(err); got != codes.FailedPrecondition {
-		t.Fatalf("code = %v (err %v), want FailedPrecondition", got, err)
+			_, err := s.RequestActorSuspend(
+				ateletauthtest.ContextWith(ateletauthtest.CertOn(t, testNode)),
+				suspendRequest(actor.GetMetadata().GetUid()))
+			if got := apierror.Code(err); got != tc.want {
+				t.Fatalf("code = %v (err %v), want %v", got, err, tc.want)
+			}
+		})
 	}
 }

@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,10 +24,11 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
+	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
 	"go.ate.dev/substrate/internal/resources"
 
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/pkg/sandboxclass"
 )
 
@@ -93,11 +94,14 @@ const (
 // Only the components that have a relay to take or miss carry it.
 const OTLPRelayKey = attribute.Key("ate.otlp.relay")
 
+// LogPartialKey marks a non-final chunk of a container log line.
+const LogPartialKey = attribute.Key("ate.log.partial")
+
 // ActorStateKey is log-only. It is bounded, but it is only ever recorded beside
 // actor identity, which no metric may carry.
 const ActorStateKey = attribute.Key("ate.actor.state")
 
-// Values for ActorStateKey, mirroring ateapipb.ActorState with the
+// Values for ActorStateKey, mirroring ateapi.ActorState with the
 // ACTOR_STATE_ prefix dropped so the two cannot fork. ActorStateDeleted is the
 // exception and has no enum counterpart: the record is gone, so no stored state
 // can stand for it.
@@ -115,21 +119,21 @@ const (
 
 // ActorStateValue maps the committed state onto its label value, so a producer
 // reports the state the store holds rather than one it names by hand.
-func ActorStateValue(state ateapipb.ActorState) string {
+func ActorStateValue(state ateapi.ActorState) string {
 	switch state {
-	case ateapipb.ActorState_ACTOR_STATE_RESUMING:
+	case ateapi.ActorState_ACTOR_STATE_RESUMING:
 		return ActorStateResuming
-	case ateapipb.ActorState_ACTOR_STATE_RUNNING:
+	case ateapi.ActorState_ACTOR_STATE_RUNNING:
 		return ActorStateRunning
-	case ateapipb.ActorState_ACTOR_STATE_SUSPENDING:
+	case ateapi.ActorState_ACTOR_STATE_SUSPENDING:
 		return ActorStateSuspending
-	case ateapipb.ActorState_ACTOR_STATE_SUSPENDED:
+	case ateapi.ActorState_ACTOR_STATE_SUSPENDED:
 		return ActorStateSuspended
-	case ateapipb.ActorState_ACTOR_STATE_CRASHED:
+	case ateapi.ActorState_ACTOR_STATE_CRASHED:
 		return ActorStateCrashed
-	case ateapipb.ActorState_ACTOR_STATE_DELETING:
+	case ateapi.ActorState_ACTOR_STATE_DELETING:
 		return ActorStateDeleting
-	case ateapipb.ActorState_ACTOR_STATE_REVERTING:
+	case ateapi.ActorState_ACTOR_STATE_REVERTING:
 		return ActorStateReverting
 	default:
 		return ActorStateUnknown
@@ -167,6 +171,20 @@ const (
 	RouterResumeKey        = attribute.Key("ate.router.resume")
 	RouterOutcomeKey       = attribute.Key("ate.router.outcome")
 	StatsSourceKey         = attribute.Key("ate.stats.source")
+	DNSDecisionKey         = attribute.Key("ate.dns.decision")
+)
+
+// Worker identity, on the ate.worker.* resource instruments only. It breaks the
+// small value set rule above on purpose, like k8s.node.name on the k8s node
+// metrics: one value per live worker, so the series count follows the fleet and
+// not the actors. A Worker is named after its pod UID, thus a new pod starts new
+// series. The k8s keys are the registry's. Here they name the worker's pod and
+// node, the values the worker's own telemetry has as resource attributes, so
+// the two join.
+const (
+	WorkerNameKey  = attribute.Key("ate.worker.name")
+	K8sPodNameKey  = attribute.Key("k8s.pod.name")
+	K8sNodeNameKey = attribute.Key("k8s.node.name")
 )
 
 // Keys of the actor usage record. Logs only: the measurements are unbounded and
@@ -191,6 +209,28 @@ const (
 // the record ateworker-gvisor writes when a hosted actor's sandbox has no process
 // left. Logs only: it is only ever recorded beside actor identity.
 const SandboxOOMKillsKey = attribute.Key("ate.sandbox.oom_kills")
+
+// Keys of the record a worker writes when a container of an actor exits. Logs
+// only: they are only ever recorded beside actor identity.
+//
+// ActorExitedContainerNameKey selects the record. actorlog removes each ate.*
+// key from a container's line, so only a worker can write this key. The name
+// has its own key because ActorContainerNameKey marks a line that the container
+// wrote.
+//
+// ProcessExitCodeKey is the OTel registry attribute, reused verbatim. A
+// container can write it in its own lines.
+const (
+	ActorExitedContainerNameKey = attribute.Key("ate.actor.exited_container.name")
+	ProcessExitCodeKey          = attribute.Key("process.exit.code")
+)
+
+// LogIostreamKey identifies the container's stdout or stderr stream.
+const (
+	LogIostreamKey    = attribute.Key("log.iostream")
+	LogIostreamStdout = "stdout"
+	LogIostreamStderr = "stderr"
+)
 
 // Values for StatsKindKey. An initial or final sample brackets an activation; a
 // periodic one is the timer's.
@@ -239,6 +279,13 @@ const (
 	ImageCacheOutcomeTimeout   = "timeout"
 )
 
+// Values for DNSDecisionKey: whether the actor's egress policy let the sandbox
+// DNS relay forward a query. The relay answers a denied query with NXDOMAIN.
+const (
+	DNSDecisionAllowed = "allowed"
+	DNSDecisionDenied  = "denied"
+)
+
 // Values for FileCacheNameKey.
 const (
 	// FileCacheSandboxAsset is the sandbox asset cache: the runsc binaries,
@@ -262,8 +309,11 @@ const (
 // reports the same condition. It is a capacity signal, not a defect. A request
 // that the router sheds from a full parking lot is RouterOutcomeNoCapacity when
 // its resume failed with ResourceExhausted. A 503 without a gRPC cause, such as
-// a denied egress request, a failed policy lookup, or a shed request whose
-// resume failed for a different reason, is RouterOutcomeUnavailable.
+// a failed policy lookup or a shed request whose resume failed for a different
+// reason, is RouterOutcomeUnavailable. RouterOutcomeDenied is a request the
+// router refused by policy (a 403 or PermissionDenied), such as an egress
+// request outside the actor's egress policy. It is a policy decision, not a
+// defect.
 const (
 	RouterOutcomeOK                 = "ok"
 	RouterOutcomeCancelled          = "cancelled"
@@ -274,6 +324,7 @@ const (
 	RouterOutcomeNotFound           = "not_found"
 	RouterOutcomeUnavailable        = "unavailable"
 	RouterOutcomeRateLimited        = "rate_limited"
+	RouterOutcomeDenied             = "denied"
 	RouterOutcomeResumeError        = "resume_error"
 )
 
@@ -438,6 +489,19 @@ func WorkerPoolAttributes(namespace, name string) []attribute.KeyValue {
 	}
 }
 
+// WorkerMetricAttributes returns the labels of the per-worker instruments. The
+// Kubernetes coordinates of a Worker are required and immutable, so they are
+// always set.
+func WorkerMetricAttributes(w *ateapi.Worker) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{
+		WorkerNameKey.String(w.GetMetadata().GetName()),
+		K8sPodNameKey.String(w.GetWorkerPod()),
+		K8sNodeNameKey.String(w.GetNodeName()),
+		SandboxClassAttribute(hardware.SandboxClass(w.GetStatus())),
+	}
+	return append(attrs, WorkerPoolAttributes(w.GetWorkerNamespace(), w.GetWorkerPool())...)
+}
+
 // ActorRefAttributes returns the subset knowable before the Actor record
 // resolves: only the (atespace, name) the request addresses. The uid and version
 // are server-assigned and unknown until the record loads, so they are omitted.
@@ -449,7 +513,7 @@ func ActorRefAttributes(actorRef resources.ActorRef) []attribute.KeyValue {
 }
 
 // ActorAttributes is nil-safe; a nil Actor yields zero-valued attributes.
-func ActorAttributes(a *ateapipb.Actor) []attribute.KeyValue {
+func ActorAttributes(a *ateapi.Actor) []attribute.KeyValue {
 	return []attribute.KeyValue{
 		AtespaceKey.String(a.GetMetadata().GetAtespace()),
 		ActorNameKey.String(a.GetMetadata().GetName()),
@@ -507,7 +571,7 @@ func ActorRefLogAttrs(actorRef resources.ActorRef) []slog.Attr {
 // The worker-pool pair is omitted while the actor holds no assignment, so a
 // crash before the actor reaches a worker reports no pool rather than an
 // empty-string one.
-func ActorMetricAttributes(a *ateapipb.Actor, sandboxClass, operationName string) []attribute.KeyValue {
+func ActorMetricAttributes(a *ateapi.Actor, sandboxClass, operationName string) []attribute.KeyValue {
 	if a == nil {
 		return nil
 	}

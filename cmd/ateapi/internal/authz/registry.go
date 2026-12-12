@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,9 +17,9 @@ package authz
 import (
 	"slices"
 
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/resources"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
@@ -88,8 +88,22 @@ func onWorker(relation, name string, fldPath *field.Path) ([]check, field.ErrorL
 	return []check{{relation: relation, object: WorkerObject(name)}}, nil
 }
 
-// resourceRef identifies an atespaced resource. Both *ateapipb.ObjectRef and
-// *ateapipb.ResourceMetadata satisfy it, including as nil pointers.
+func onCSIDriver(relation, name string, fldPath *field.Path) ([]check, field.ErrorList) {
+	if errs := validateName(name, fldPath); len(errs) > 0 {
+		return nil, errs
+	}
+	return []check{{relation: relation, object: CSIDriverObject(name)}}, nil
+}
+
+func onExternalVolumeClass(relation, name string, fldPath *field.Path) ([]check, field.ErrorList) {
+	if errs := validateName(name, fldPath); len(errs) > 0 {
+		return nil, errs
+	}
+	return []check{{relation: relation, object: ExternalVolumeClassObject(name)}}, nil
+}
+
+// resourceRef identifies an atespaced resource. Both *ateapi.ObjectRef and
+// *ateapi.ResourceMetadata satisfy it, including as nil pointers.
 type resourceRef interface {
 	GetAtespace() string
 	GetName() string
@@ -123,9 +137,16 @@ func onTag(relation string, ref resourceRef, fldPath *field.Path) ([]check, fiel
 	return []check{{relation: relation, object: TagObject(ref.GetAtespace(), ref.GetName())}}, nil
 }
 
+func onExternalVolume(relation string, ref resourceRef, fldPath *field.Path) ([]check, field.ErrorList) {
+	if errs := validateRef(ref, fldPath); len(errs) > 0 {
+		return nil, errs
+	}
+	return []check{{relation: relation, object: ExternalVolumeObject(ref.GetAtespace(), ref.GetName())}}, nil
+}
+
 // onSourceTag checks can_use_tag on the tag an actor is created from, if the
 // request names one.
-func onSourceTag(ref *ateapipb.ObjectRef, fldPath *field.Path) ([]check, field.ErrorList) {
+func onSourceTag(ref *ateapi.ObjectRef, fldPath *field.Path) ([]check, field.ErrorList) {
 	if ref == nil {
 		return nil, nil
 	}
@@ -147,10 +168,28 @@ type rpcRule struct {
 	// authorizedInHandler, when set, says how the RPC's handler authorizes
 	// the caller; the interceptor passes such RPCs through unchecked.
 	authorizedInHandler string
+	// actor, set by actorRule, returns the Actor the request names.
+	actor actorExtractor
+	// ateletByNode, set by ateletOnNode, lets atelet call the RPC for the
+	// Actor hosted on atelet's own node, in place of extract's checks.
+	ateletByNode bool
 }
 
 func rule(extract checkExtractor) rpcRule {
 	return rpcRule{extract: extract}
+}
+
+// actorRule checks relation on the Actor that actorFor names in the request at
+// fldPath. extract and actor come from the same actorFor and fldPath.
+func actorRule[T any](relation string, fldPath *field.Path, actorFor func(T) resourceRef) rpcRule {
+	return rpcRule{
+		extract: checksOf(func(r T) ([]check, field.ErrorList) {
+			return onActor(relation, actorFor(r), fldPath)
+		}),
+		actor: actorOf(func(r T) (resourceRef, *field.Path) {
+			return actorFor(r), fldPath
+		}),
+	}
 }
 
 // inHandler registers an RPC whose handler authorizes the caller, as how
@@ -164,53 +203,53 @@ func inHandler(how string) rpcRule {
 // from it.
 var defaultRPCPermissions = map[string]rpcRule{
 	// Atespaces.
-	ateapipb.Control_CreateAtespace_FullMethodName: rule(checksOf(func(*ateapipb.CreateAtespaceRequest) ([]check, field.ErrorList) {
+	ateapi.Control_CreateAtespace_FullMethodName: rule(checksOf(func(*ateapi.CreateAtespaceRequest) ([]check, field.ErrorList) {
 		return onGlobal(RelationCanCreateAtespace)
 	})),
-	ateapipb.Control_ListAtespaces_FullMethodName: rule(checksOf(func(*ateapipb.ListAtespacesRequest) ([]check, field.ErrorList) {
+	ateapi.Control_ListAtespaces_FullMethodName: rule(checksOf(func(*ateapi.ListAtespacesRequest) ([]check, field.ErrorList) {
 		return onGlobal(RelationCanListAtespaces)
 	})),
-	ateapipb.Control_GetAtespace_FullMethodName: rule(checksOf(func(r *ateapipb.GetAtespaceRequest) ([]check, field.ErrorList) {
+	ateapi.Control_GetAtespace_FullMethodName: rule(checksOf(func(r *ateapi.GetAtespaceRequest) ([]check, field.ErrorList) {
 		return onAtespace(RelationCanGet, r.GetAtespace().GetName(), field.NewPath("atespace", "name"))
 	})),
-	ateapipb.Control_DeleteAtespace_FullMethodName: rule(checksOf(func(r *ateapipb.DeleteAtespaceRequest) ([]check, field.ErrorList) {
+	ateapi.Control_DeleteAtespace_FullMethodName: rule(checksOf(func(r *ateapi.DeleteAtespaceRequest) ([]check, field.ErrorList) {
 		return onAtespace(RelationCanDelete, r.GetAtespace().GetName(), field.NewPath("atespace", "name"))
 	})),
 
 	// Access policies.
-	ateapipb.Control_GetGlobalAccessPolicy_FullMethodName: rule(checksOf(func(*ateapipb.GetGlobalAccessPolicyRequest) ([]check, field.ErrorList) {
+	ateapi.Control_GetGlobalAccessPolicy_FullMethodName: rule(checksOf(func(*ateapi.GetGlobalAccessPolicyRequest) ([]check, field.ErrorList) {
 		return onGlobal(RelationCanGetAccessPolicy)
 	})),
-	ateapipb.Control_CreateGlobalAccessPolicy_FullMethodName: rule(checksOf(func(*ateapipb.CreateGlobalAccessPolicyRequest) ([]check, field.ErrorList) {
+	ateapi.Control_CreateGlobalAccessPolicy_FullMethodName: rule(checksOf(func(*ateapi.CreateGlobalAccessPolicyRequest) ([]check, field.ErrorList) {
 		return onGlobal(RelationCanCreateAccessPolicy)
 	})),
-	ateapipb.Control_UpdateGlobalAccessPolicy_FullMethodName: rule(checksOf(func(*ateapipb.UpdateGlobalAccessPolicyRequest) ([]check, field.ErrorList) {
+	ateapi.Control_UpdateGlobalAccessPolicy_FullMethodName: rule(checksOf(func(*ateapi.UpdateGlobalAccessPolicyRequest) ([]check, field.ErrorList) {
 		return onGlobal(RelationCanUpdateAccessPolicy)
 	})),
-	ateapipb.Control_GetAtespaceAccessPolicy_FullMethodName: rule(checksOf(func(r *ateapipb.GetAtespaceAccessPolicyRequest) ([]check, field.ErrorList) {
+	ateapi.Control_GetAtespaceAccessPolicy_FullMethodName: rule(checksOf(func(r *ateapi.GetAtespaceAccessPolicyRequest) ([]check, field.ErrorList) {
 		return onAtespace(RelationCanGetAccessPolicy, r.GetAtespace().GetName(), field.NewPath("atespace", "name"))
 	})),
-	ateapipb.Control_CreateAtespaceAccessPolicy_FullMethodName: rule(checksOf(func(r *ateapipb.CreateAtespaceAccessPolicyRequest) ([]check, field.ErrorList) {
+	ateapi.Control_CreateAtespaceAccessPolicy_FullMethodName: rule(checksOf(func(r *ateapi.CreateAtespaceAccessPolicyRequest) ([]check, field.ErrorList) {
 		return onAtespace(RelationCanCreateAccessPolicy, r.GetAtespace().GetName(), field.NewPath("atespace", "name"))
 	})),
-	ateapipb.Control_UpdateAtespaceAccessPolicy_FullMethodName: rule(checksOf(func(r *ateapipb.UpdateAtespaceAccessPolicyRequest) ([]check, field.ErrorList) {
+	ateapi.Control_UpdateAtespaceAccessPolicy_FullMethodName: rule(checksOf(func(r *ateapi.UpdateAtespaceAccessPolicyRequest) ([]check, field.ErrorList) {
 		return onAtespace(RelationCanUpdateAccessPolicy, r.GetAtespace().GetName(), field.NewPath("atespace", "name"))
 	})),
-	ateapipb.Control_DeleteAtespaceAccessPolicy_FullMethodName: rule(checksOf(func(r *ateapipb.DeleteAtespaceAccessPolicyRequest) ([]check, field.ErrorList) {
+	ateapi.Control_DeleteAtespaceAccessPolicy_FullMethodName: rule(checksOf(func(r *ateapi.DeleteAtespaceAccessPolicyRequest) ([]check, field.ErrorList) {
 		return onAtespace(RelationCanDeleteAccessPolicy, r.GetAtespace().GetName(), field.NewPath("atespace", "name"))
 	})),
 
 	// Actor templates.
-	ateapipb.Control_CreateActorTemplate_FullMethodName: rule(checksOf(func(r *ateapipb.CreateActorTemplateRequest) ([]check, field.ErrorList) {
+	ateapi.Control_CreateActorTemplate_FullMethodName: rule(checksOf(func(r *ateapi.CreateActorTemplateRequest) ([]check, field.ErrorList) {
 		return onAtespace(RelationCanCreateActorTemplate, r.GetActorTemplate().GetMetadata().GetAtespace(), field.NewPath("actor_template", "metadata", "atespace"))
 	})),
-	ateapipb.Control_GetActorTemplate_FullMethodName: rule(checksOf(func(r *ateapipb.GetActorTemplateRequest) ([]check, field.ErrorList) {
+	ateapi.Control_GetActorTemplate_FullMethodName: rule(checksOf(func(r *ateapi.GetActorTemplateRequest) ([]check, field.ErrorList) {
 		return onActorTemplate(RelationCanGet, r.GetActorTemplate(), field.NewPath("actor_template"))
 	})),
-	ateapipb.Control_ListActorTemplates_FullMethodName: rule(checksOf(func(r *ateapipb.ListActorTemplatesRequest) ([]check, field.ErrorList) {
+	ateapi.Control_ListActorTemplates_FullMethodName: rule(checksOf(func(r *ateapi.ListActorTemplatesRequest) ([]check, field.ErrorList) {
 		return onAtespaceOrGlobal(RelationCanListActorTemplates, r.GetAtespace(), field.NewPath("atespace"))
 	})),
-	ateapipb.Control_DeleteActorTemplate_FullMethodName: rule(checksOf(func(r *ateapipb.DeleteActorTemplateRequest) ([]check, field.ErrorList) {
+	ateapi.Control_DeleteActorTemplate_FullMethodName: rule(checksOf(func(r *ateapi.DeleteActorTemplateRequest) ([]check, field.ErrorList) {
 		return onActorTemplate(RelationCanDelete, r.GetActorTemplate(), field.NewPath("actor_template"))
 	})),
 
@@ -218,87 +257,120 @@ var defaultRPCPermissions = map[string]rpcRule{
 	// the actor template it runs, which may live in another atespace. Creating
 	// one from an explicit source tag also requires can_use_tag on that tag;
 	// the handler checks the tag's scope, completion and template.
-	ateapipb.Control_CreateActor_FullMethodName: rule(checksOf(func(r *ateapipb.CreateActorRequest) ([]check, field.ErrorList) {
+	ateapi.Control_CreateActor_FullMethodName: rule(checksOf(func(r *ateapi.CreateActorRequest) ([]check, field.ErrorList) {
 		actorChecks, actorErrs := onAtespace(RelationCanCreateActor, r.GetActor().GetMetadata().GetAtespace(), field.NewPath("actor", "metadata", "atespace"))
 		templateChecks, templateErrs := onActorTemplate(RelationCanUseTemplate, r.GetActor().GetActorTemplate(), field.NewPath("actor", "actor_template"))
 		checks, errs := both(actorChecks, actorErrs, templateChecks, templateErrs)
 		tagChecks, tagErrs := onSourceTag(r.GetActor().GetSourceTag(), field.NewPath("actor", "source_tag"))
 		return both(checks, errs, tagChecks, tagErrs)
 	})),
-	ateapipb.Control_GetActor_FullMethodName: rule(checksOf(func(r *ateapipb.GetActorRequest) ([]check, field.ErrorList) {
+	ateapi.Control_GetActor_FullMethodName: rule(checksOf(func(r *ateapi.GetActorRequest) ([]check, field.ErrorList) {
 		return onActor(RelationCanGet, r.GetActor(), field.NewPath("actor"))
 	})),
-	ateapipb.Control_ListActors_FullMethodName: rule(checksOf(func(r *ateapipb.ListActorsRequest) ([]check, field.ErrorList) {
+	ateapi.Control_ListActors_FullMethodName: rule(checksOf(func(r *ateapi.ListActorsRequest) ([]check, field.ErrorList) {
 		return onAtespaceOrGlobal(RelationCanListActors, r.GetAtespace(), field.NewPath("atespace"))
 	})),
-	ateapipb.Control_UpdateActor_FullMethodName: rule(checksOf(func(r *ateapipb.UpdateActorRequest) ([]check, field.ErrorList) {
+	ateapi.Control_UpdateActor_FullMethodName: rule(checksOf(func(r *ateapi.UpdateActorRequest) ([]check, field.ErrorList) {
 		actorChecks, actorErrs := onActor(RelationCanUpdate, r.GetActor().GetMetadata(), field.NewPath("actor", "metadata"))
 		templateChecks, templateErrs := onActorTemplate(RelationCanUseTemplate, r.GetActor().GetActorTemplate(), field.NewPath("actor", "actor_template"))
 		return both(actorChecks, actorErrs, templateChecks, templateErrs)
 	})),
-	ateapipb.Control_DeleteActor_FullMethodName: rule(checksOf(func(r *ateapipb.DeleteActorRequest) ([]check, field.ErrorList) {
+	ateapi.Control_DeleteActor_FullMethodName: rule(checksOf(func(r *ateapi.DeleteActorRequest) ([]check, field.ErrorList) {
 		return onActor(RelationCanDelete, r.GetActor(), field.NewPath("actor"))
 	})),
 
 	// Actor lifecycle.
-	ateapipb.Control_ResumeActor_FullMethodName: rule(checksOf(func(r *ateapipb.ResumeActorRequest) ([]check, field.ErrorList) {
+	ateapi.Control_ResumeActor_FullMethodName: rule(checksOf(func(r *ateapi.ResumeActorRequest) ([]check, field.ErrorList) {
 		return onActor(RelationCanResume, r.GetActor(), field.NewPath("actor"))
 	})),
-	ateapipb.Control_SuspendActor_FullMethodName: rule(checksOf(func(r *ateapipb.SuspendActorRequest) ([]check, field.ErrorList) {
+	ateapi.Control_SuspendActor_FullMethodName: rule(checksOf(func(r *ateapi.SuspendActorRequest) ([]check, field.ErrorList) {
 		return onActor(RelationCanSuspend, r.GetActor(), field.NewPath("actor"))
 	})),
-	ateapipb.Control_RevertActor_FullMethodName: rule(checksOf(func(r *ateapipb.RevertActorRequest) ([]check, field.ErrorList) {
+	ateapi.Control_RevertActor_FullMethodName: rule(checksOf(func(r *ateapi.RevertActorRequest) ([]check, field.ErrorList) {
 		return onActor(RelationCanRevert, r.GetActor(), field.NewPath("actor"))
 	})),
 
 	// Actor egress policies.
-	ateapipb.Control_GetActorEgressPolicy_FullMethodName: rule(checksOf(func(r *ateapipb.GetActorEgressPolicyRequest) ([]check, field.ErrorList) {
-		return onActor(RelationCanGetEgressPolicy, r.GetActor(), field.NewPath("actor"))
-	})),
-	ateapipb.Control_CreateActorEgressPolicy_FullMethodName: rule(checksOf(func(r *ateapipb.CreateActorEgressPolicyRequest) ([]check, field.ErrorList) {
+	//
+	// atelet reads the egress policy of an Actor on its node, for the worker
+	// that enforces it.
+	ateapi.Control_GetActorEgressPolicy_FullMethodName: actorRule(RelationCanGetEgressPolicy, field.NewPath("actor"), func(r *ateapi.GetActorEgressPolicyRequest) resourceRef {
+		return r.GetActor()
+	}).ateletOnNode(),
+	ateapi.Control_CreateActorEgressPolicy_FullMethodName: rule(checksOf(func(r *ateapi.CreateActorEgressPolicyRequest) ([]check, field.ErrorList) {
 		return onActor(RelationCanCreateEgressPolicy, r.GetActor(), field.NewPath("actor"))
 	})),
-	ateapipb.Control_UpdateActorEgressPolicy_FullMethodName: rule(checksOf(func(r *ateapipb.UpdateActorEgressPolicyRequest) ([]check, field.ErrorList) {
+	ateapi.Control_UpdateActorEgressPolicy_FullMethodName: rule(checksOf(func(r *ateapi.UpdateActorEgressPolicyRequest) ([]check, field.ErrorList) {
 		return onActor(RelationCanUpdateEgressPolicy, r.GetActor(), field.NewPath("actor"))
 	})),
-	ateapipb.Control_DeleteActorEgressPolicy_FullMethodName: rule(checksOf(func(r *ateapipb.DeleteActorEgressPolicyRequest) ([]check, field.ErrorList) {
+	ateapi.Control_DeleteActorEgressPolicy_FullMethodName: rule(checksOf(func(r *ateapi.DeleteActorEgressPolicyRequest) ([]check, field.ErrorList) {
 		return onActor(RelationCanDeleteEgressPolicy, r.GetActor(), field.NewPath("actor"))
 	})),
 
 	// Workers.
-	ateapipb.Control_CreateWorker_FullMethodName: rule(checksOf(func(*ateapipb.CreateWorkerRequest) ([]check, field.ErrorList) {
+	ateapi.Control_CreateWorker_FullMethodName: rule(checksOf(func(*ateapi.CreateWorkerRequest) ([]check, field.ErrorList) {
 		return onGlobal(RelationCanCreateWorker)
 	})),
-	ateapipb.Control_ListWorkers_FullMethodName: rule(checksOf(func(*ateapipb.ListWorkersRequest) ([]check, field.ErrorList) {
+	ateapi.Control_ListWorkers_FullMethodName: rule(checksOf(func(*ateapi.ListWorkersRequest) ([]check, field.ErrorList) {
 		return onGlobal(RelationCanListWorkers)
 	})),
-	ateapipb.Control_GetWorker_FullMethodName: rule(checksOf(func(r *ateapipb.GetWorkerRequest) ([]check, field.ErrorList) {
+	ateapi.Control_GetWorker_FullMethodName: rule(checksOf(func(r *ateapi.GetWorkerRequest) ([]check, field.ErrorList) {
 		return onWorker(RelationCanGet, r.GetWorker().GetName(), field.NewPath("worker", "name"))
 	})),
-	ateapipb.Control_UpdateWorker_FullMethodName: rule(checksOf(func(r *ateapipb.UpdateWorkerRequest) ([]check, field.ErrorList) {
+	ateapi.Control_UpdateWorker_FullMethodName: rule(checksOf(func(r *ateapi.UpdateWorkerRequest) ([]check, field.ErrorList) {
 		return onWorker(RelationCanUpdate, r.GetWorker().GetMetadata().GetName(), field.NewPath("worker", "metadata", "name"))
 	})),
-	ateapipb.Control_DeleteWorker_FullMethodName: rule(checksOf(func(r *ateapipb.DeleteWorkerRequest) ([]check, field.ErrorList) {
+	ateapi.Control_DeleteWorker_FullMethodName: rule(checksOf(func(r *ateapi.DeleteWorkerRequest) ([]check, field.ErrorList) {
 		return onWorker(RelationCanDelete, r.GetWorker().GetName(), field.NewPath("worker", "name"))
 	})),
-	ateapipb.Control_DrainWorker_FullMethodName: rule(checksOf(func(r *ateapipb.DrainWorkerRequest) ([]check, field.ErrorList) {
+	ateapi.Control_DrainWorker_FullMethodName: rule(checksOf(func(r *ateapi.DrainWorkerRequest) ([]check, field.ErrorList) {
 		return onWorker(RelationCanDrain, r.GetWorker().GetName(), field.NewPath("worker", "name"))
 	})),
-	ateapipb.Control_MarkWorkerAvailable_FullMethodName: rule(checksOf(func(r *ateapipb.MarkWorkerAvailableRequest) ([]check, field.ErrorList) {
+	ateapi.Control_MarkWorkerAvailable_FullMethodName: rule(checksOf(func(r *ateapi.MarkWorkerAvailableRequest) ([]check, field.ErrorList) {
 		return onWorker(RelationCanUpdate, r.GetWorker().GetName(), field.NewPath("worker", "name"))
 	})),
-	ateapipb.Control_MarkWorkerUnavailable_FullMethodName: rule(checksOf(func(r *ateapipb.MarkWorkerUnavailableRequest) ([]check, field.ErrorList) {
+	ateapi.Control_MarkWorkerUnavailable_FullMethodName: rule(checksOf(func(r *ateapi.MarkWorkerUnavailableRequest) ([]check, field.ErrorList) {
 		return onWorker(RelationCanUpdate, r.GetWorker().GetName(), field.NewPath("worker", "name"))
 	})),
-	ateapipb.Control_ListWorkerActorAssignments_FullMethodName: rule(checksOf(func(r *ateapipb.ListWorkerActorAssignmentsRequest) ([]check, field.ErrorList) {
+	ateapi.Control_ListWorkerActorAssignments_FullMethodName: rule(checksOf(func(r *ateapi.ListWorkerActorAssignmentsRequest) ([]check, field.ErrorList) {
 		return onWorker(RelationCanListActorAssignments, r.GetWorker().GetName(), field.NewPath("worker", "name"))
 	})),
 
+	// CSI drivers. Global-scoped like workers.
+	ateapi.Control_CreateCsiDriver_FullMethodName: rule(checksOf(func(*ateapi.CreateCsiDriverRequest) ([]check, field.ErrorList) {
+		return onGlobal(RelationCanCreateCSIDriver)
+	})),
+	ateapi.Control_ListCsiDrivers_FullMethodName: rule(checksOf(func(*ateapi.ListCsiDriversRequest) ([]check, field.ErrorList) {
+		return onGlobal(RelationCanListCSIDrivers)
+	})),
+	ateapi.Control_GetCsiDriver_FullMethodName: rule(checksOf(func(r *ateapi.GetCsiDriverRequest) ([]check, field.ErrorList) {
+		return onCSIDriver(RelationCanGet, r.GetCsiDriver().GetName(), field.NewPath("csi_driver", "name"))
+	})),
+	ateapi.Control_UpdateCsiDriver_FullMethodName: rule(checksOf(func(r *ateapi.UpdateCsiDriverRequest) ([]check, field.ErrorList) {
+		return onCSIDriver(RelationCanUpdate, r.GetCsiDriver().GetMetadata().GetName(), field.NewPath("csi_driver", "metadata", "name"))
+	})),
+	ateapi.Control_DeleteCsiDriver_FullMethodName: rule(checksOf(func(r *ateapi.DeleteCsiDriverRequest) ([]check, field.ErrorList) {
+		return onCSIDriver(RelationCanDelete, r.GetCsiDriver().GetName(), field.NewPath("csi_driver", "name"))
+	})),
+	// External volume classes. Global-scoped like workers.
+	ateapi.Control_CreateExternalVolumeClass_FullMethodName: rule(checksOf(func(*ateapi.CreateExternalVolumeClassRequest) ([]check, field.ErrorList) {
+		return onGlobal(RelationCanCreateExternalVolumeClass)
+	})),
+	ateapi.Control_ListExternalVolumeClasses_FullMethodName: rule(checksOf(func(*ateapi.ListExternalVolumeClassesRequest) ([]check, field.ErrorList) {
+		return onGlobal(RelationCanListExternalVolumeClasses)
+	})),
+	ateapi.Control_GetExternalVolumeClass_FullMethodName: rule(checksOf(func(r *ateapi.GetExternalVolumeClassRequest) ([]check, field.ErrorList) {
+		return onExternalVolumeClass(RelationCanGet, r.GetExternalVolumeClass().GetName(), field.NewPath("external_volume_class", "name"))
+	})),
+	ateapi.Control_DeleteExternalVolumeClass_FullMethodName: rule(checksOf(func(r *ateapi.DeleteExternalVolumeClassRequest) ([]check, field.ErrorList) {
+		return onExternalVolumeClass(RelationCanDelete, r.GetExternalVolumeClass().GetName(), field.NewPath("external_volume_class", "name"))
+	})),
+
 	// Actor identity credentials.
-	ateapipb.Control_MintActorJwt_FullMethodName: rule(checksOf(func(r *ateapipb.MintActorJwtRequest) ([]check, field.ErrorList) {
+	ateapi.Control_MintActorJwt_FullMethodName: rule(checksOf(func(r *ateapi.MintActorJwtRequest) ([]check, field.ErrorList) {
 		return onActor(RelationCanMintActorJWT, r.GetActor(), field.NewPath("actor"))
 	})),
-	ateapipb.Control_MintActorCertificate_FullMethodName: rule(checksOf(func(r *ateapipb.MintActorCertificateRequest) ([]check, field.ErrorList) {
+	ateapi.Control_MintActorCertificate_FullMethodName: rule(checksOf(func(r *ateapi.MintActorCertificateRequest) ([]check, field.ErrorList) {
 		return onActor(RelationCanMintActorCertificate, r.GetActor(), field.NewPath("actor"))
 	})),
 
@@ -308,28 +380,54 @@ var defaultRPCPermissions = map[string]rpcRule{
 	//
 	// TODO: Creating and publishing tags expose an actor's data; see the TODO
 	// on type tag in model.fga.
-	ateapipb.Control_CreateTag_FullMethodName: rule(checksOf(func(r *ateapipb.CreateTagRequest) ([]check, field.ErrorList) {
+	ateapi.Control_CreateTag_FullMethodName: rule(checksOf(func(r *ateapi.CreateTagRequest) ([]check, field.ErrorList) {
 		return onAtespace(RelationCanCreateTag, r.GetTag().GetSourceActor().GetAtespace(), field.NewPath("tag", "source_actor", "atespace"))
 	})),
-	ateapipb.Control_GetTag_FullMethodName: rule(checksOf(func(r *ateapipb.GetTagRequest) ([]check, field.ErrorList) {
+	ateapi.Control_GetTag_FullMethodName: rule(checksOf(func(r *ateapi.GetTagRequest) ([]check, field.ErrorList) {
 		return onTag(RelationCanGet, r.GetTag(), field.NewPath("tag"))
 	})),
-	ateapipb.Control_ListTags_FullMethodName: rule(checksOf(func(r *ateapipb.ListTagsRequest) ([]check, field.ErrorList) {
+	ateapi.Control_ListTags_FullMethodName: rule(checksOf(func(r *ateapi.ListTagsRequest) ([]check, field.ErrorList) {
 		return onAtespaceOrGlobal(RelationCanListTags, r.GetAtespace(), field.NewPath("atespace"))
 	})),
-	ateapipb.Control_UpdateTag_FullMethodName: rule(checksOf(func(r *ateapipb.UpdateTagRequest) ([]check, field.ErrorList) {
+	ateapi.Control_UpdateTag_FullMethodName: rule(checksOf(func(r *ateapi.UpdateTagRequest) ([]check, field.ErrorList) {
 		return onTag(RelationCanUpdate, r.GetTag().GetMetadata(), field.NewPath("tag", "metadata"))
 	})),
-	ateapipb.Control_DeleteTag_FullMethodName: rule(checksOf(func(r *ateapipb.DeleteTagRequest) ([]check, field.ErrorList) {
+	ateapi.Control_DeleteTag_FullMethodName: rule(checksOf(func(r *ateapi.DeleteTagRequest) ([]check, field.ErrorList) {
 		return onTag(RelationCanDelete, r.GetTag(), field.NewPath("tag"))
+	})),
+
+	// External volumes are read-only: atespace viewers get and list. Their
+	// reference policy is read by viewers and written by owners.
+	ateapi.Control_GetExternalVolume_FullMethodName: rule(checksOf(func(r *ateapi.GetExternalVolumeRequest) ([]check, field.ErrorList) {
+		return onExternalVolume(RelationCanGet, r.GetExternalVolume(), field.NewPath("external_volume"))
+	})),
+	ateapi.Control_ListExternalVolumes_FullMethodName: rule(checksOf(func(r *ateapi.ListExternalVolumesRequest) ([]check, field.ErrorList) {
+		return onAtespaceOrGlobal(RelationCanListExternalVolumes, r.GetAtespace(), field.NewPath("atespace"))
+	})),
+	ateapi.Control_ListUsableExternalVolumes_FullMethodName: rule(checksOf(func(r *ateapi.ListUsableExternalVolumesRequest) ([]check, field.ErrorList) {
+		return onAtespace(RelationCanListUsableExternalVolumes, r.GetAtespace().GetName(), field.NewPath("atespace", "name"))
+	})),
+	ateapi.Control_GetExternalVolumeReferencePolicy_FullMethodName: rule(checksOf(func(r *ateapi.GetExternalVolumeReferencePolicyRequest) ([]check, field.ErrorList) {
+		return onExternalVolume(RelationCanGetReferencePolicy, r.GetExternalVolume(), field.NewPath("external_volume"))
+	})),
+	ateapi.Control_CreateExternalVolumeReferencePolicy_FullMethodName: rule(checksOf(func(r *ateapi.CreateExternalVolumeReferencePolicyRequest) ([]check, field.ErrorList) {
+		return onExternalVolume(RelationCanCreateReferencePolicy, r.GetExternalVolume(), field.NewPath("external_volume"))
+	})),
+	ateapi.Control_UpdateExternalVolumeReferencePolicy_FullMethodName: rule(checksOf(func(r *ateapi.UpdateExternalVolumeReferencePolicyRequest) ([]check, field.ErrorList) {
+		return onExternalVolume(RelationCanUpdateReferencePolicy, r.GetExternalVolume(), field.NewPath("external_volume"))
+	})),
+	ateapi.Control_DeleteExternalVolumeReferencePolicy_FullMethodName: rule(checksOf(func(r *ateapi.DeleteExternalVolumeReferencePolicyRequest) ([]check, field.ErrorList) {
+		return onExternalVolume(RelationCanDeleteReferencePolicy, r.GetExternalVolume(), field.NewPath("external_volume"))
 	})),
 
 	// WorkerService is served only to atelet, which each handler
 	// authenticates by its mTLS SPIFFE ID.
-	ateapipb.WorkerService_RegisterWorker_FullMethodName:             inHandler("ateletauth: caller is atelet on the Worker's node"),
-	ateapipb.WorkerService_ReportActorCrashed_FullMethodName:         inHandler("ateletauth: caller is atelet on the node of the Worker hosting the Actor"),
-	ateapipb.WorkerService_RequestActorSuspend_FullMethodName:        inHandler("ateletauth: caller is atelet on the node of the Worker hosting the Actor"),
-	ateapipb.WorkerService_MintWorkerActorCertificate_FullMethodName: inHandler("ateletauth: caller is atelet on the node of the Worker the Actor is assigned to"),
-	ateapipb.WorkerService_MintWorkerActorJwt_FullMethodName:         inHandler("ateletauth: caller is atelet on the node hosting the Actor"),
-	ateapipb.WorkerService_ReportActorSnapshotState_FullMethodName:   inHandler("ateletauth: caller is atelet on the node the Actor is placed on or holds a local snapshot of it"),
+	ateapi.WorkerService_AcquireWorkerEpoch_FullMethodName:         inHandler("ateletauth: caller is atelet on the Worker's node"),
+	ateapi.WorkerService_RegisterWorker_FullMethodName:             inHandler("ateletauth: caller is atelet on the Worker's node"),
+	ateapi.WorkerService_SetWorkerSandboxRuntimes_FullMethodName:   inHandler("ateletauth: caller is atelet on the Worker's node"),
+	ateapi.WorkerService_ReportActorCrashed_FullMethodName:         inHandler("ateletauth: caller is atelet on the node of the Worker hosting the Actor"),
+	ateapi.WorkerService_RequestActorSuspend_FullMethodName:        inHandler("ateletauth: caller is atelet on the node of the Worker hosting the Actor"),
+	ateapi.WorkerService_MintWorkerActorCertificate_FullMethodName: inHandler("ateletauth: caller is atelet on the node of the Worker the Actor is assigned to"),
+	ateapi.WorkerService_MintWorkerActorJwt_FullMethodName:         inHandler("ateletauth: caller is atelet on the node hosting the Actor"),
+	ateapi.WorkerService_ReportActorSnapshotState_FullMethodName:   inHandler("ateletauth: caller is atelet on the node the Actor is placed on"),
 }

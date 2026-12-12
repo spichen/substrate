@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,13 +21,13 @@ import (
 	"log/slog"
 	"time"
 
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/ateattr"
 	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
 	"go.ate.dev/substrate/internal/resources"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -70,7 +70,7 @@ func (w *WorkerWorkflow) giveUpOnNode(nodeName string) {
 // record in place, and a retry fast-forwards past whatever the previous attempt
 // already did. An absent Worker is NOT_FOUND rather than success; idempotency
 // belongs to the caller, which knows whether that is the state it wanted.
-func (w *WorkerWorkflow) DeleteWorker(ctx context.Context, name string, precondition store.DeletePreconditions) (*ateapipb.Worker, error) {
+func (w *WorkerWorkflow) DeleteWorker(ctx context.Context, name string, precondition store.Precondition) (*ateapi.Worker, error) {
 	ctx = preview.ContextWithOptIn(ctx)
 	worker, err := w.ensureMarkedForDeletion(ctx, name, precondition)
 	if err != nil {
@@ -90,24 +90,23 @@ func (w *WorkerWorkflow) DeleteWorker(ctx context.Context, name string, precondi
 // ensureMarkedForDeletion sets the Worker's delete_time, checking
 // precondition, and drains it, returning the stored copy. Skips when a
 // previous attempt already marked the Worker.
-func (w *WorkerWorkflow) ensureMarkedForDeletion(ctx context.Context, name string, precondition store.DeletePreconditions) (_ *ateapipb.Worker, err error) {
+func (w *WorkerWorkflow) ensureMarkedForDeletion(ctx context.Context, name string, precondition store.Precondition) (_ *ateapi.Worker, err error) {
 	ctx, done := stepSpan(ctx, "MarkWorkerForDeletion")
 	defer func() { err = done(err) }()
 
-	var alreadyDeleting *ateapipb.Worker
-	marked, err := w.store.MarkWorkerForDeletion(ctx, name, precondition, func(toUpdate *ateapipb.Worker) error {
+	var alreadyDeleting *ateapi.Worker
+	marked, err := w.store.MarkWorkerForDeletion(ctx, name, precondition, func(toUpdate *ateapi.Worker) error {
 		if toUpdate.GetMetadata().GetDeleteTime() != nil {
 			alreadyDeleting = toUpdate
 			return errAlreadyMarked
 		}
 		// Scheduling only places on ACTIVE Workers, so draining first stops a
 		// concurrent resume from binding to a page the sweep has already passed.
-		// The delete would cascade that assignment away and leave the Actor
-		// pointing at a Worker that is gone.
+		// The delete would then find that assignment and refuse.
 		if toUpdate.Status == nil {
-			toUpdate.Status = &ateapipb.WorkerStatus{}
+			toUpdate.Status = &ateapi.WorkerStatus{}
 		}
-		toUpdate.Status.State = ateapipb.WorkerState_WORKER_STATE_DRAINING
+		toUpdate.Status.State = ateapi.WorkerState_WORKER_STATE_DRAINING
 		return nil
 	})
 	if errors.Is(err, errAlreadyMarked) {
@@ -116,13 +115,13 @@ func (w *WorkerWorkflow) ensureMarkedForDeletion(ctx context.Context, name strin
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrUIDConflict) {
-			return nil, apierror.Aborted("Worker %s does not have uid %s", name, precondition.UID)
+			return nil, apierror.Aborted("Worker %s does not have uid %s", name, precondition.UID).WithCause(err)
 		}
 		if errors.Is(err, store.ErrVersionConflict) {
-			return nil, apierror.Aborted("concurrent update conflict, please retry")
+			return nil, apierror.Aborted("concurrent update conflict, please retry").WithCause(err)
 		}
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, apierror.NotFound("Worker %s not found", name)
+			return nil, apierror.NotFound("Worker %s not found", name).WithCause(err)
 		}
 		return nil, fmt.Errorf("while marking worker for deletion: %w", err)
 	}
@@ -136,7 +135,7 @@ func (w *WorkerWorkflow) ensureMarkedForDeletion(ctx context.Context, name strin
 // where this left off. An Actor with an operation in progress is skipped
 // instead, so the others are still released, and the call then fails as
 // ABORTED for the caller to retry once that operation is done.
-func (w *WorkerWorkflow) ensureBoundActorsReleased(ctx context.Context, worker *ateapipb.Worker) (err error) {
+func (w *WorkerWorkflow) ensureBoundActorsReleased(ctx context.Context, worker *ateapi.Worker) (err error) {
 	ctx, done := stepSpan(ctx, "ReleaseBoundActors")
 	defer func() { err = done(err) }()
 
@@ -173,11 +172,10 @@ func (w *WorkerWorkflow) ensureBoundActorsReleased(ctx context.Context, worker *
 	return nil
 }
 
-// releaseBoundActor resets one Actor bound to the Worker. An Actor that already
-// reached ACTOR_STATE_SUSPENDED saved its state cleanly during graceful
-// termination, so it is left untouched and remains resumable. An Actor that was
-// still running when the pod disappeared is moved to ACTOR_STATE_CRASHED and its
-// pod pointers are cleared.
+// releaseBoundActor resets one Actor bound to the Worker. An Actor that was
+// still running when the pod disappeared is moved to ACTOR_STATE_CRASHED, and a
+// DELETING one stays DELETING; either way its pod pointers are cleared with the
+// release.
 //
 // Nothing to release is the common case and reports success: a superseded
 // assignment and an Actor that has since moved elsewhere both leave no Actor
@@ -188,11 +186,7 @@ func (w *WorkerWorkflow) ensureBoundActorsReleased(ctx context.Context, worker *
 // the reclaim below runs, nor lose a checkpoint it is still uploading. An Actor
 // whose lease is held is left for a retry (errActorBusy). A write that still
 // races this one fails the version check as ABORTED.
-func (w *WorkerWorkflow) releaseBoundActor(ctx context.Context, worker *ateapipb.Worker, assignment *ateapipb.ActorAssignment) error {
-	if assignment.GetActor() == nil {
-		markSkipped(ctx, "assignment names no actor")
-		return nil
-	}
+func (w *WorkerWorkflow) releaseBoundActor(ctx context.Context, worker *ateapi.Worker, assignment *ateapi.ActorAssignment) error {
 	name := worker.GetMetadata().GetName()
 	actorRef := resources.ActorRefFromObjectRef(assignment.GetActor())
 	lease, err := w.store.AcquireLease(ctx, actorLeaseKey(actorRef))
@@ -205,6 +199,9 @@ func (w *WorkerWorkflow) releaseBoundActor(ctx context.Context, worker *ateapipb
 	defer lease.Close()
 	ctx = lease.Context()
 
+	// The assignment was listed before the lease was taken. An Actor deleted,
+	// recreated, or released since then no longer points at this Worker, and
+	// its assignment went with that write.
 	actor, err := w.store.GetActor(ctx, actorRef)
 	if errors.Is(err, store.ErrNotFound) {
 		markSkipped(ctx, "assigned actor no longer exists")
@@ -213,19 +210,9 @@ func (w *WorkerWorkflow) releaseBoundActor(ctx context.Context, worker *ateapipb
 	if err != nil {
 		return fmt.Errorf("while getting actor to release from worker %s: %w", name, err)
 	}
-	if actor.GetMetadata().GetUid() != assignment.GetActorUid() {
-		markSkipped(ctx, "assignment names a superseded actor incarnation")
-		return nil
-	}
-	// Skip if a concurrent SuspendActor already cleared the pointer, or if the
-	// actor has since been placed on a different worker.
-	if actor.GetStatus().GetWorkerAssignment().GetWorker().GetName() != name {
+	if actor.GetMetadata().GetUid() != assignment.GetActorUid() ||
+		actor.GetStatus().GetWorkerAssignment().GetWorker().GetName() != name {
 		markSkipped(ctx, "actor no longer points at this worker")
-		return nil
-	}
-	// If the actor is suspended, it's already been released.
-	if actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
-		markSkipped(ctx, "actor suspended cleanly before the pod went away")
 		return nil
 	}
 
@@ -239,32 +226,33 @@ func (w *WorkerWorkflow) releaseBoundActor(ctx context.Context, worker *ateapipb
 }
 
 // crashBoundActor moves an Actor that lost its sandbox on the Worker to
-// ACTOR_STATE_CRASHED and clears its pointers at the Worker. crashMsg is
-// recorded in the Actor's status. An Actor in ACTOR_STATE_DELETING is left
-// untouched. The Actor's assignment row in the worker is left for the caller to
+// ACTOR_STATE_CRASHED, clears its pointers at the Worker, and releases its
+// assignment in the same write. crashMsg is recorded in the Actor's status. An
+// Actor in ACTOR_STATE_DELETING only has its worker assignment cleared with the
 // release.
 // A concurrent write to the Actor fails this as ABORTED.
-func (w *WorkerWorkflow) crashBoundActor(ctx context.Context, worker *ateapipb.Worker, actorRef resources.ActorRef, actor *ateapipb.Actor, logMsg, crashMsg string) error {
+func (w *WorkerWorkflow) crashBoundActor(ctx context.Context, worker *ateapi.Worker, actorRef resources.ActorRef, actor *ateapi.Actor, logMsg, crashMsg string) error {
+	name := worker.GetMetadata().GetName()
 	// DELETING is final. A CRASHED actor can be reverted and resumed, and the
-	// delete may already have collected its volumes and snapshots. The delete's
-	// retry clears the actor's pointers.
-	if actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_DELETING {
-		markSkipped(ctx, "actor is DELETING")
-		return nil
+	// delete may already have collected its volumes and snapshots. Its
+	// assigned node stays, for the delete to reclaim the actor's state there.
+	if actor.GetStatus().GetState() == ateapi.ActorState_ACTOR_STATE_DELETING {
+		_, err := w.store.UpdateActorAndRelease(ctx, actorRef, store.PreconditionFrom(actor), func(toUpdate *ateapi.Actor) error {
+			toUpdate.Status.WorkerAssignment = nil
+			return nil
+		})
+		return releaseWriteError(name, err)
 	}
 
-	name := worker.GetMetadata().GetName()
 	opName := ateattr.OperationUnknown
 	switch actor.GetStatus().GetState() {
-	case ateapipb.ActorState_ACTOR_STATE_RESUMING:
+	case ateapi.ActorState_ACTOR_STATE_RESUMING:
 		opName = ateattr.OperationResume
-	case ateapipb.ActorState_ACTOR_STATE_SUSPENDING:
+	case ateapi.ActorState_ACTOR_STATE_SUSPENDING:
 		opName = ateattr.OperationSuspend
-	case ateapipb.ActorState_ACTOR_STATE_REVERTING:
+	case ateapi.ActorState_ACTOR_STATE_REVERTING:
 		opName = ateattr.OperationRevert
 	}
-
-	wasAlreadyCrashed := actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_CRASHED
 
 	// Snapshot crash attributes before pod and pool pointers are cleared on actor.
 	sandboxClass := actor.GetStatus().GetWorkerAssignment().GetSandboxRuntime().GetSandboxClass()
@@ -273,30 +261,33 @@ func (w *WorkerWorkflow) crashBoundActor(ctx context.Context, worker *ateapipb.W
 	slog.LogAttrs(ctx, slog.LevelInfo, logMsg,
 		append(ateattr.ActorLogAttrs(resources.ActorAttributionFromActor(actor)),
 			slog.String("worker", name))...)
-	_, err := w.store.UpdateActor(ctx, actorRef, store.PreconditionFrom(actor), func(toUpdate *ateapipb.Actor) error {
-		toUpdate.Status.State = ateapipb.ActorState_ACTOR_STATE_CRASHED
-		if !wasAlreadyCrashed {
-			toUpdate.Status.Crash = newActorCrash(opName, crashMsg)
-		}
+	_, err := w.store.UpdateActorAndRelease(ctx, actorRef, store.PreconditionFrom(actor), func(toUpdate *ateapi.Actor) error {
+		toUpdate.Status.State = ateapi.ActorState_ACTOR_STATE_CRASHED
+		toUpdate.Status.Crash = newActorCrash(opName, crashMsg)
 		toUpdate.Status.WorkerAssignment = nil
 		return nil
 	})
+	if err != nil {
+		return releaseWriteError(name, err)
+	}
+
+	logActorCrashed(ctx, actor, opName)
+	recordActorCrash(ctx, crashAttrs)
+	return nil
+}
+
+// releaseWriteError maps a failed write releasing an Actor from the Worker
+// name. A write without the Actor's lease, such as the UpdateActor RPC, can
+// still move its version.
+func releaseWriteError(name string, err error) error {
 	switch {
-	case err == nil:
-	case errors.Is(err, store.ErrNotFound):
-		// The actor was deleted out from under us; nothing points here anymore.
+	case err == nil, errors.Is(err, store.ErrNotFound):
 		return nil
 	case errors.Is(err, store.ErrUIDConflict), errors.Is(err, store.ErrVersionConflict):
-		return apierror.Aborted("concurrent update conflict, please retry")
+		return apierror.Aborted("concurrent update conflict, please retry").WithCause(err)
 	default:
 		return fmt.Errorf("while releasing actor from worker %s: %w", name, err)
 	}
-
-	if !wasAlreadyCrashed {
-		logActorCrashed(ctx, actor, opName)
-		recordActorCrash(ctx, crashAttrs)
-	}
-	return nil
 }
 
 // reclaimActorStateOnNode asks the atelet on the worker's node to terminate the
@@ -312,7 +303,7 @@ func (w *WorkerWorkflow) crashBoundActor(ctx context.Context, worker *ateapipb.W
 // on its assigned node. Each Terminate gets w.reclaimTimeout so a hung unmount,
 // such as against a dead NFS server, cannot run out the delete's own deadline
 // and fail the release after it.
-func (w *WorkerWorkflow) reclaimActorStateOnNode(ctx context.Context, worker *ateapipb.Worker, actor *ateapipb.Actor) {
+func (w *WorkerWorkflow) reclaimActorStateOnNode(ctx context.Context, worker *ateapi.Worker, actor *ateapi.Actor) {
 	ctx, done := stepSpan(ctx, "ReclaimActorStateOnNode")
 	defer func() { _ = done(nil) }()
 
@@ -343,6 +334,12 @@ func (w *WorkerWorkflow) reclaimActorStateOnNode(ctx context.Context, worker *at
 	slog.InfoContext(ctx, "Reclaiming the node state of an actor released from a worker whose pod is gone", logAttrs...)
 	// The template is not resolvable from this workflow, and a delete can
 	// outlive it. The fallback spec carries the external volumes to unmount.
+	volumes, err := resolveActorVolumes(ctx, w.store, actor)
+	if err != nil {
+		slog.WarnContext(ctx, "Could not read a released actor's external volumes; leaving its node state for its revert or delete",
+			append(logAttrs, slog.Any("err", err))...)
+		return
+	}
 	callCtx, cancel := context.WithTimeout(ctx, w.reclaimTimeout)
 	defer cancel()
 	_, err = ateletpb.NewAteletClient(conn).Terminate(callCtx, &ateletpb.TerminateRequest{
@@ -352,7 +349,7 @@ func (w *WorkerWorkflow) reclaimActorStateOnNode(ctx context.Context, worker *at
 		ActorUid:              actor.GetMetadata().GetUid(),
 		ActorTemplateAtespace: actor.GetActorTemplate().GetAtespace(),
 		ActorTemplateName:     actor.GetActorTemplate().GetName(),
-		Spec:                  fallbackWorkloadSpec(actor),
+		Spec:                  fallbackWorkloadSpec(volumes),
 	})
 	switch status.Code(err) {
 	case codes.OK:
@@ -370,7 +367,7 @@ func (w *WorkerWorkflow) reclaimActorStateOnNode(ctx context.Context, worker *at
 
 // finalizeDeleted removes the worker from the store and returns the deleted
 // record.
-func (w *WorkerWorkflow) finalizeDeleted(ctx context.Context, worker *ateapipb.Worker) (_ *ateapipb.Worker, err error) {
+func (w *WorkerWorkflow) finalizeDeleted(ctx context.Context, worker *ateapi.Worker) (_ *ateapi.Worker, err error) {
 	ctx, done := stepSpan(ctx, "FinalizeDeleted")
 	defer func() { err = done(err) }()
 
@@ -378,16 +375,20 @@ func (w *WorkerWorkflow) finalizeDeleted(ctx context.Context, worker *ateapipb.W
 	// Only the uid guards the delete. Each actor the sweep releases updates the
 	// Worker's allocation and moves its version. The uid still refuses a Worker
 	// replaced by a new incarnation.
-	precondition := store.DeletePreconditions{UID: worker.GetMetadata().GetUid()}
+	precondition := store.Precondition{UID: worker.GetMetadata().GetUid()}
 	deleted, err := w.store.DeleteWorker(ctx, name, precondition)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			return nil, apierror.NotFound("Worker %s not found", name)
+			return nil, apierror.NotFound("Worker %s not found", name).WithCause(err)
 		case errors.Is(err, store.ErrUIDConflict):
-			return nil, apierror.Aborted("Worker %s does not have uid %s", name, precondition.UID)
+			return nil, apierror.Aborted("Worker %s does not have uid %s", name, precondition.UID).WithCause(err)
 		case errors.Is(err, store.ErrVersionConflict):
-			return nil, apierror.Aborted("concurrent update conflict, please retry")
+			return nil, apierror.Aborted("concurrent update conflict, please retry").WithCause(err)
+		case errors.Is(err, store.ErrFailedPrecondition):
+			// The sweep released every Actor that names this Worker, so a
+			// leftover assignment means the store is inconsistent.
+			return nil, apierror.Internal("Worker %s still holds assignments after its Actors were released", name).WithCause(err)
 		}
 		return nil, fmt.Errorf("while deleting worker from DB: %w", err)
 	}

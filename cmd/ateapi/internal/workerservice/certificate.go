@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,19 +24,19 @@ import (
 	"path"
 	"time"
 
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/apivalidation"
 	"go.ate.dev/substrate/cmd/ateapi/internal/ateletauth"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/internal/substratex509"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 )
 
 // MintWorkerActorCertificate mints a Substrate-issued SPIFFE certificate that asserts
 // a worker acting on behalf of a particular actor.
-func (s *Server) MintWorkerActorCertificate(ctx context.Context, req *ateapipb.MintWorkerActorCertificateRequest) (*ateapipb.MintWorkerActorCertificateResponse, error) {
-	if errs := apivalidation.ValidateMintWorkerActorCertificateRequest(ctx, req); len(errs) > 0 {
+func (s *Server) MintWorkerActorCertificate(ctx context.Context, req *ateapi.MintWorkerActorCertificateRequest) (*ateapi.MintWorkerActorCertificateResponse, error) {
+	if errs := apivalidation.ValidateMintWorkerActorCertificateRequest(ctx, s.gates, req); len(errs) > 0 {
 		return nil, resources.ToAPIError(errs)
 	}
 
@@ -51,7 +51,7 @@ func (s *Server) MintWorkerActorCertificate(ctx context.Context, req *ateapipb.M
 
 	dbActor, err := s.store.GetActor(ctx, resources.ActorRefFromObjectRef(req.GetActor()))
 	if errors.Is(err, store.ErrNotFound) {
-		return nil, apierror.NotFound("actor not found")
+		return nil, apierror.NotFound("actor not found").WithCause(err)
 	} else if err != nil {
 		return nil, fmt.Errorf("while retrieving actor: %w", err)
 	}
@@ -61,12 +61,9 @@ func (s *Server) MintWorkerActorCertificate(ctx context.Context, req *ateapipb.M
 	if err := s.checkActorOnNode(ctx, dbActor, caller.NodeName, "certificate"); err != nil {
 		return nil, err
 	}
-	// The status must name the requesting worker. When it names one,
-	// checkActorOnNode has confirmed in the store's worker assignments that
-	// this worker holds the actor. When it names none (a SUSPENDED actor on
-	// assigned_node, or a resume that has bound a worker but not yet recorded
-	// it), checkActorOnNode read assigned_node alone, and no worker runs the
-	// actor yet.
+	// The status must name the requesting worker. A status that names none (a
+	// SUSPENDED actor on assigned_node) passes checkActorOnNode, but no worker
+	// runs the actor.
 	if assigned := dbActor.GetStatus().GetWorkerAssignment().GetWorker().GetName(); assigned == "" || assigned != req.GetWorker().GetName() {
 		slog.WarnContext(ctx, "Refusing a worker-for-actor certificate for an actor not assigned to the calling worker",
 			slog.String("actor", resources.ActorRefFromActor(dbActor).String()),
@@ -105,8 +102,8 @@ func (s *Server) MintWorkerActorCertificate(ctx context.Context, req *ateapipb.M
 		IsCA:                  false,
 	}
 
-	err = substratex509.AddActorIdentityToCertificate(
-		&substratex509.ActorIdentity{
+	err = substratex509.AddWorkerForActorIdentityToCertificate(
+		&substratex509.WorkerForActorIdentity{
 			Atespace:  dbActor.GetMetadata().GetAtespace(),
 			ActorName: dbActor.GetMetadata().GetName(),
 			ActorUid:  dbActor.GetMetadata().GetUid(),
@@ -123,7 +120,7 @@ func (s *Server) MintWorkerActorCertificate(ctx context.Context, req *ateapipb.M
 		return nil, fmt.Errorf("while signing certificate: %w", err)
 	}
 
-	return &ateapipb.MintWorkerActorCertificateResponse{
+	return &ateapi.MintWorkerActorCertificateResponse{
 		ActorCertificates: chain,
 	}, nil
 }

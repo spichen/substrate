@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Copyright 2026 Google LLC
+# Copyright 2026 The Agent Substrate Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -19,5 +19,10 @@ set -o errexit -o nounset -o pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 cd "${ROOT}"
 
-go mod vendor
 go mod tidy
+go mod vendor
+
+for mod in tools/*/go.mod; do
+  [ -f "${mod}" ] || continue
+  go -C "$(dirname "${mod}")" mod tidy
+done

@@ -1,4 +1,4 @@
-//  Copyright 2026 Google LLC
+//  Copyright 2026 The Agent Substrate Authors
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -15,32 +15,34 @@
 package controlapi
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 )
 
 func TestWorkloadSpecFromActorTemplate(t *testing.T) {
 	tests := []struct {
 		name     string
-		template *ateapipb.ActorTemplate
+		template *ateapi.ActorTemplate
 		want     *ateletpb.WorkloadSpec
 	}{
 		{
 			name: "converts DurableDir volume and mounts",
-			template: &ateapipb.ActorTemplate{
-				Metadata: &ateapipb.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
-				Volumes: []*ateapipb.Volume{
-					{Name: "home", DurableDir: &ateapipb.DurableDirVolumeSource{}},
+			template: &ateapi.ActorTemplate{
+				Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
+				Volumes: []*ateapi.Volume{
+					{Name: "home", DurableDir: &ateapi.DurableDirVolumeSource{}},
 				},
-				Containers: []*ateapipb.Container{
+				Containers: []*ateapi.Container{
 					{
 						Name:  "main",
 						Image: "main",
-						VolumeMounts: []*ateapipb.VolumeMount{
+						VolumeMounts: []*ateapi.VolumeMount{
 							{Name: "home", MountPath: "/home/user"},
 							{Name: "home", MountPath: "/workspace"},
 						},
@@ -68,29 +70,29 @@ func TestWorkloadSpecFromActorTemplate(t *testing.T) {
 		},
 		{
 			name: "converts SystemInfo volume with actorMetadata items",
-			template: &ateapipb.ActorTemplate{
-				Metadata: &ateapipb.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
-				Volumes: []*ateapipb.Volume{
+			template: &ateapi.ActorTemplate{
+				Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
+				Volumes: []*ateapi.Volume{
 					{
 						Name: "system-info",
-						SystemInfo: &ateapipb.SystemInfoVolumeSource{
-							DataSources: []*ateapipb.SystemInfoDataSource{
-								{ActorMetadata: &ateapipb.ActorMetadataDataSource{
-									Items: []*ateapipb.ActorMetadataItem{
-										{Field: ateapipb.ActorMetadataField_ACTOR_METADATA_FIELD_NAME, Path: "actor-name"},
-										{Field: ateapipb.ActorMetadataField_ACTOR_METADATA_FIELD_ATESPACE, Path: "atespace"},
-										{Field: ateapipb.ActorMetadataField_ACTOR_METADATA_FIELD_UID, Path: "identity/actor-uid"},
+						SystemInfo: &ateapi.SystemInfoVolumeSource{
+							DataSources: []*ateapi.SystemInfoDataSource{
+								{ActorMetadata: &ateapi.ActorMetadataDataSource{
+									Items: []*ateapi.ActorMetadataItem{
+										{Field: ateapi.ActorMetadataField_ACTOR_METADATA_FIELD_NAME, Path: "actor-name"},
+										{Field: ateapi.ActorMetadataField_ACTOR_METADATA_FIELD_ATESPACE, Path: "atespace"},
+										{Field: ateapi.ActorMetadataField_ACTOR_METADATA_FIELD_UID, Path: "identity/actor-uid"},
 									},
 								}},
 							},
 						},
 					},
 				},
-				Containers: []*ateapipb.Container{
+				Containers: []*ateapi.Container{
 					{
 						Name:  "main",
 						Image: "main",
-						VolumeMounts: []*ateapipb.VolumeMount{
+						VolumeMounts: []*ateapi.VolumeMount{
 							{Name: "system-info", MountPath: "/run/ate"},
 						},
 					},
@@ -126,17 +128,17 @@ func TestWorkloadSpecFromActorTemplate(t *testing.T) {
 		},
 		{
 			name: "converts Image volume and mounts",
-			template: &ateapipb.ActorTemplate{
-				Metadata: &ateapipb.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
-				Volumes: []*ateapipb.Volume{
-					{Name: "home", DurableDir: &ateapipb.DurableDirVolumeSource{}},
-					{Name: "agent", Image: &ateapipb.ImageVolumeSource{Reference: "example.com/agent@sha256:abc"}},
+			template: &ateapi.ActorTemplate{
+				Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
+				Volumes: []*ateapi.Volume{
+					{Name: "home", DurableDir: &ateapi.DurableDirVolumeSource{}},
+					{Name: "agent", Image: &ateapi.ImageVolumeSource{Reference: "example.com/agent@sha256:abc"}},
 				},
-				Containers: []*ateapipb.Container{
+				Containers: []*ateapi.Container{
 					{
 						Name:  "main",
 						Image: "main",
-						VolumeMounts: []*ateapipb.VolumeMount{
+						VolumeMounts: []*ateapi.VolumeMount{
 							{Name: "home", MountPath: "/home/user"},
 							{Name: "agent", MountPath: "/ate"},
 						},
@@ -168,23 +170,23 @@ func TestWorkloadSpecFromActorTemplate(t *testing.T) {
 		},
 		{
 			name: "converts trustBundle data sources carrying the name for node-side resolution",
-			template: &ateapipb.ActorTemplate{
-				Metadata: &ateapipb.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
-				Volumes: []*ateapipb.Volume{
+			template: &ateapi.ActorTemplate{
+				Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
+				Volumes: []*ateapi.Volume{
 					{
 						Name: "system-info",
-						SystemInfo: &ateapipb.SystemInfoVolumeSource{
-							DataSources: []*ateapipb.SystemInfoDataSource{
-								{TrustBundle: &ateapipb.TrustBundleDataSource{Names: []string{"egress-trust"}, Path: "trust/ca.pem"}},
+						SystemInfo: &ateapi.SystemInfoVolumeSource{
+							DataSources: []*ateapi.SystemInfoDataSource{
+								{TrustBundle: &ateapi.TrustBundleDataSource{Names: []string{"egress-trust"}, Path: "trust/ca.pem"}},
 							},
 						},
 					},
 				},
-				Containers: []*ateapipb.Container{
+				Containers: []*ateapi.Container{
 					{
 						Name:  "main",
 						Image: "main",
-						VolumeMounts: []*ateapipb.VolumeMount{
+						VolumeMounts: []*ateapi.VolumeMount{
 							{Name: "system-info", MountPath: "/run/substrate/certs"},
 						},
 					},
@@ -216,17 +218,17 @@ func TestWorkloadSpecFromActorTemplate(t *testing.T) {
 		},
 		{
 			name: "skips non-DurableDir volumes",
-			template: &ateapipb.ActorTemplate{
-				Metadata: &ateapipb.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
-				Volumes: []*ateapipb.Volume{
+			template: &ateapi.ActorTemplate{
+				Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
+				Volumes: []*ateapi.Volume{
 					{Name: "unsupported"},
-					{Name: "home", DurableDir: &ateapipb.DurableDirVolumeSource{}},
+					{Name: "home", DurableDir: &ateapi.DurableDirVolumeSource{}},
 				},
-				Containers: []*ateapipb.Container{
+				Containers: []*ateapi.Container{
 					{
 						Name:  "main",
 						Image: "main",
-						VolumeMounts: []*ateapipb.VolumeMount{
+						VolumeMounts: []*ateapi.VolumeMount{
 							{Name: "home", MountPath: "/workspace"},
 						},
 					},
@@ -252,12 +254,12 @@ func TestWorkloadSpecFromActorTemplate(t *testing.T) {
 		},
 		{
 			name: "container without volume mounts has none",
-			template: &ateapipb.ActorTemplate{
-				Metadata: &ateapipb.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
-				Volumes: []*ateapipb.Volume{
-					{Name: "home", DurableDir: &ateapipb.DurableDirVolumeSource{}},
+			template: &ateapi.ActorTemplate{
+				Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
+				Volumes: []*ateapi.Volume{
+					{Name: "home", DurableDir: &ateapi.DurableDirVolumeSource{}},
 				},
-				Containers: []*ateapipb.Container{
+				Containers: []*ateapi.Container{
 					{Name: "main", Image: "main"},
 				},
 			},
@@ -273,13 +275,13 @@ func TestWorkloadSpecFromActorTemplate(t *testing.T) {
 		},
 		{
 			name: "maps literal env",
-			template: &ateapipb.ActorTemplate{
-				Metadata: &ateapipb.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
-				Containers: []*ateapipb.Container{
+			template: &ateapi.ActorTemplate{
+				Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
+				Containers: []*ateapi.Container{
 					{
 						Name:  "main",
 						Image: "main",
-						Env: []*ateapipb.EnvVar{
+						Env: []*ateapi.EnvVar{
 							{Name: "LITERAL", Value: "plain"},
 							{Name: "EMPTY", Value: ""},
 						},
@@ -299,9 +301,9 @@ func TestWorkloadSpecFromActorTemplate(t *testing.T) {
 		},
 		{
 			name: "maps command and args",
-			template: &ateapipb.ActorTemplate{
-				Metadata: &ateapipb.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
-				Containers: []*ateapipb.Container{
+			template: &ateapi.ActorTemplate{
+				Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl1"},
+				Containers: []*ateapi.Container{
 					{
 						Name:    "main",
 						Image:   "main",
@@ -335,14 +337,14 @@ func TestWorkloadSpecFromActorTemplate(t *testing.T) {
 }
 
 func TestWorkloadSpecFromActorTemplatePropagatesWakeupProbe(t *testing.T) {
-	got, err := workloadSpecFromActorTemplate(&ateapipb.ActorTemplate{
-		Metadata: &ateapipb.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl-wakeup-probe"},
-		Containers: []*ateapipb.Container{
+	got, err := workloadSpecFromActorTemplate(&ateapi.ActorTemplate{
+		Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl-wakeup-probe"},
+		Containers: []*ateapi.Container{
 			{
 				Name:  "with-probe",
 				Image: "main",
-				WakeupProbe: &ateapipb.WakeupProbe{
-					HttpGet:        &ateapipb.HttpGetAction{Path: "/health", Port: 8080},
+				WakeupProbe: &ateapi.WakeupProbe{
+					HttpGet:        &ateapi.HttpGetAction{Path: "/health", Port: 8080},
 					TimeoutSeconds: 45,
 				},
 			},
@@ -378,56 +380,46 @@ func TestWorkloadSpecFromActorTemplatePropagatesWakeupProbe(t *testing.T) {
 }
 
 func TestAppendExternalVolumes(t *testing.T) {
-	template := &ateapipb.ActorTemplate{
-		Containers: []*ateapipb.Container{
+	template := &ateapi.ActorTemplate{
+		Containers: []*ateapi.Container{
 			{
 				Name: "main",
-				VolumeMounts: []*ateapipb.VolumeMount{
+				VolumeMounts: []*ateapi.VolumeMount{
 					{Name: "vol-1", MountPath: "/mnt/vol1"},
 				},
 			},
 		},
-		Volumes: []*ateapipb.Volume{
+		Volumes: []*ateapi.Volume{
 			{
 				Name: "vol-1",
-				External: &ateapipb.ExternalVolumeSource{Template: &ateapipb.ExternalVolumeTemplate{
-					StorageClassName: "pd-standard",
+				External: &ateapi.ExternalVolumeSource{Template: &ateapi.ExternalVolumeTemplate{
+					ExternalVolumeClass: &ateapi.ObjectRef{Name: "pd-standard"},
 				}},
 			},
 			{
 				Name:       "vol-2",
-				DurableDir: &ateapipb.DurableDirVolumeSource{},
+				DurableDir: &ateapi.DurableDirVolumeSource{},
 			},
 			{
 				Name: "unmounted-vol",
-				External: &ateapipb.ExternalVolumeSource{Template: &ateapipb.ExternalVolumeTemplate{
-					StorageClassName: "pd-standard",
+				External: &ateapi.ExternalVolumeSource{Template: &ateapi.ExternalVolumeTemplate{
+					ExternalVolumeClass: &ateapi.ObjectRef{Name: "pd-standard"},
 				}},
 			},
 		},
 	}
 
-	actor := &ateapipb.Actor{
-		Metadata: &ateapipb.ResourceMetadata{
-			Atespace: "space-abc",
-			Name:     "actor-123",
-		},
-		Status: &ateapipb.ActorStatus{
-			ExternalVolumes: &ateapipb.ExternalVolumes{Volumes: []*ateapipb.ExternalVolumeStatus{
-				{
-					Name:            "vol-1",
-					StorageVolumeId: "vol-gce-pd-123",
-					VolumeType:      "pd-standard",
-					VolumeContext:   map[string]string{"foo": "bar"},
-				},
-			}},
-		},
-	}
+	volumes := []actorVolume{{
+		name: "vol-1",
+		csi:  &ateapi.CsiVolumeStatus{VolumeId: "vol-gce-pd-123", DriverName: "pd-standard", VolumeContext: map[string]string{"foo": "bar"}},
+	}}
 
 	for _, tt := range []struct {
 		name                  string
+		mountOptions          []string
 		volumePublishContexts map[string]map[string]string
 		wantPublishCtx        map[string]string
+		wantMountOptions      []string
 	}{
 		{
 			name:                  "with attachment metadata",
@@ -437,10 +429,20 @@ func TestAppendExternalVolumes(t *testing.T) {
 		{
 			name: "without attachment metadata",
 		},
+		{
+			name:             "with mount options",
+			mountOptions:     []string{"nfsvers=4.1", "noatime"},
+			wantMountOptions: []string{"nfsvers=4.1", "noatime"},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			testVols := []actorVolume{{
+				name: volumes[0].name,
+				csi:  proto.CloneOf(volumes[0].csi),
+			}}
+			testVols[0].csi.MountOptions = tt.mountOptions
 			workloadSpec := &ateletpb.WorkloadSpec{}
-			if err := appendExternalVolumes(workloadSpec, template, actor, tt.volumePublishContexts); err != nil {
+			if err := appendExternalVolumes(workloadSpec, template, testVols, tt.volumePublishContexts); err != nil {
 				t.Fatalf("appendExternalVolumes unexpected error: %v", err)
 			}
 
@@ -450,9 +452,10 @@ func TestAppendExternalVolumes(t *testing.T) {
 						Name: "vol-1",
 						External: &ateletpb.ExternalVolumeSource{
 							StorageVolumeId: "vol-gce-pd-123",
-							VolumeType:      "pd-standard",
+							DriverName:      "pd-standard",
 							VolumeContext:   map[string]string{"foo": "bar"},
 							PublishContext:  tt.wantPublishCtx,
+							MountOptions:    tt.wantMountOptions,
 						},
 					},
 				},
@@ -464,29 +467,42 @@ func TestAppendExternalVolumes(t *testing.T) {
 		})
 	}
 
-	// Test missing mounted volume returns an error
-	missingActor := &ateapipb.Actor{
-		Metadata: &ateapipb.ResourceMetadata{
-			Atespace: "space-abc",
-			Name:     "actor-123",
-		},
-		Status: &ateapipb.ActorStatus{ExternalVolumes: &ateapipb.ExternalVolumes{Volumes: []*ateapipb.ExternalVolumeStatus{}}},
+	// A mounted volume that is not provisioned returns an error.
+	if err := appendExternalVolumes(&ateletpb.WorkloadSpec{}, template, []actorVolume{{name: "vol-1"}}, nil); !errors.Is(err, errVolumeNotProvisioned) {
+		t.Errorf("appendExternalVolumes for an unprovisioned volume = %v, want errVolumeNotProvisioned", err)
 	}
-	if err := appendExternalVolumes(&ateletpb.WorkloadSpec{}, template, missingActor, nil); err == nil {
-		t.Errorf("appendExternalVolumes expected error for missing volume, got nil")
+}
+
+// The fallback spec carries every provisioned volume, whatever the
+// ExternalVolumes preview gate says, so atelet can unmount them.
+func TestFallbackWorkloadSpec(t *testing.T) {
+	got := fallbackWorkloadSpec([]actorVolume{
+		{name: "data", csi: &ateapi.CsiVolumeStatus{VolumeId: "disk-data", DriverName: "mock", VolumeContext: map[string]string{"server": "nfs"}}},
+		{name: "logs"},
+	})
+	want := &ateletpb.WorkloadSpec{Volumes: []*ateletpb.Volume{{
+		Name: "data",
+		External: &ateletpb.ExternalVolumeSource{
+			StorageVolumeId: "disk-data",
+			DriverName:      "mock",
+			VolumeContext:   map[string]string{"server": "nfs"},
+		},
+	}}}
+	if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
+		t.Errorf("fallbackWorkloadSpec mismatch (-want +got):\n%s", diff)
 	}
 }
 
 func TestWorkloadSpecFromActorTemplatePropagatesSecurityContext(t *testing.T) {
-	got, err := workloadSpecFromActorTemplate(&ateapipb.ActorTemplate{
-		Metadata: &ateapipb.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl-caps"},
-		Containers: []*ateapipb.Container{
+	got, err := workloadSpecFromActorTemplate(&ateapi.ActorTemplate{
+		Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl-caps"},
+		Containers: []*ateapi.Container{
 			{
 				Name:  "adjusted",
 				Image: "main",
-				SecurityContext: &ateapipb.SecurityContext{
-					Capabilities: &ateapipb.Capabilities{
-						Add:  []string{"NET_ADMIN"},
+				SecurityContext: &ateapi.SecurityContext{
+					Capabilities: &ateapi.Capabilities{
+						Add:  []string{"SETUID"},
 						Drop: []string{"ALL"},
 					},
 				},
@@ -500,7 +516,22 @@ func TestWorkloadSpecFromActorTemplatePropagatesSecurityContext(t *testing.T) {
 				// nothing is put on the wire for it.
 				Name:            "empty",
 				Image:           "third",
-				SecurityContext: &ateapipb.SecurityContext{Capabilities: &ateapipb.Capabilities{}},
+				SecurityContext: &ateapi.SecurityContext{Capabilities: &ateapi.Capabilities{}},
+			},
+			{
+				Name:  "identity",
+				Image: "fourth",
+				SecurityContext: &ateapi.SecurityContext{
+					RunAsUser:          proto.Int32(1000),
+					RunAsGroup:         proto.Int32(0),
+					SupplementalGroups: []int32{4000},
+				},
+			},
+			{
+				// A user of 0 is set, not unset, so it is put on the wire.
+				Name:            "root",
+				Image:           "fifth",
+				SecurityContext: &ateapi.SecurityContext{RunAsUser: proto.Int32(0)},
 			},
 		},
 	}, nil, nil)
@@ -515,7 +546,7 @@ func TestWorkloadSpecFromActorTemplatePropagatesSecurityContext(t *testing.T) {
 				Image: "main",
 				SecurityContext: &ateletpb.SecurityContext{
 					Capabilities: &ateletpb.Capabilities{
-						Add:  []string{"NET_ADMIN"},
+						Add:  []string{"SETUID"},
 						Drop: []string{"ALL"},
 					},
 				},
@@ -528,6 +559,20 @@ func TestWorkloadSpecFromActorTemplatePropagatesSecurityContext(t *testing.T) {
 				Name:  "empty",
 				Image: "third",
 			},
+			{
+				Name:  "identity",
+				Image: "fourth",
+				SecurityContext: &ateletpb.SecurityContext{
+					RunAsUser:          proto.Int32(1000),
+					RunAsGroup:         proto.Int32(0),
+					SupplementalGroups: []int32{4000},
+				},
+			},
+			{
+				Name:            "root",
+				Image:           "fifth",
+				SecurityContext: &ateletpb.SecurityContext{RunAsUser: proto.Int32(0)},
+			},
 		},
 	}
 	if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
@@ -538,7 +583,7 @@ func TestWorkloadSpecFromActorTemplatePropagatesSecurityContext(t *testing.T) {
 func TestToAteletResources(t *testing.T) {
 	tests := []struct {
 		name string
-		in   *ateapipb.ResourceRequirements
+		in   *ateapi.ResourceRequirements
 		want *ateletpb.ResourceRequirements
 	}{{
 		name: "nil resources",
@@ -546,19 +591,19 @@ func TestToAteletResources(t *testing.T) {
 		want: nil,
 	}, {
 		name: "empty resources",
-		in:   &ateapipb.ResourceRequirements{},
+		in:   &ateapi.ResourceRequirements{},
 		want: nil,
 	}, {
 		name: "memory only",
-		in:   &ateapipb.ResourceRequirements{Limits: &ateapipb.Resources{MemoryBytes: 256 << 20}},
+		in:   &ateapi.ResourceRequirements{Limits: &ateapi.Resources{MemoryBytes: 256 << 20}},
 		want: &ateletpb.ResourceRequirements{Limits: &ateletpb.Resources{MemoryBytes: 268435456}},
 	}, {
 		name: "cpu only",
-		in:   &ateapipb.ResourceRequirements{Limits: &ateapipb.Resources{CpuMillicores: 200}},
+		in:   &ateapi.ResourceRequirements{Limits: &ateapi.Resources{CpuMillicores: 200}},
 		want: &ateletpb.ResourceRequirements{Limits: &ateletpb.Resources{CpuMillicores: 200}},
 	}, {
 		name: "both",
-		in:   &ateapipb.ResourceRequirements{Limits: &ateapipb.Resources{CpuMillicores: 1000, MemoryBytes: 1 << 30}},
+		in:   &ateapi.ResourceRequirements{Limits: &ateapi.Resources{CpuMillicores: 1000, MemoryBytes: 1 << 30}},
 		want: &ateletpb.ResourceRequirements{Limits: &ateletpb.Resources{MemoryBytes: 1073741824, CpuMillicores: 1000}},
 	}}
 
@@ -583,13 +628,13 @@ func TestToAteletResources(t *testing.T) {
 // literal leaves every test in the repository green while limits never leave
 // ate-api-server.
 func TestWorkloadSpecFromActorTemplatePropagatesResources(t *testing.T) {
-	got, err := workloadSpecFromActorTemplate(&ateapipb.ActorTemplate{
-		Metadata: &ateapipb.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl-limits"},
-		Containers: []*ateapipb.Container{
+	got, err := workloadSpecFromActorTemplate(&ateapi.ActorTemplate{
+		Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl-limits"},
+		Containers: []*ateapi.Container{
 			{
 				Name:      "limited",
 				Image:     "main",
-				Resources: &ateapipb.ResourceRequirements{Limits: &ateapipb.Resources{CpuMillicores: 200, MemoryBytes: 256 << 20}},
+				Resources: &ateapi.ResourceRequirements{Limits: &ateapi.Resources{CpuMillicores: 200, MemoryBytes: 256 << 20}},
 			},
 			{Name: "unlimited", Image: "main"},
 		},

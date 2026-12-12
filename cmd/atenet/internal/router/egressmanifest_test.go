@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@ package router
 import (
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -164,7 +165,16 @@ func TestEgressManifestsSampleThePerRequestAccessLogs(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(wantSampledLogFilter), &want); err != nil {
 		t.Fatalf("parsing wantSampledLogFilter: %v", err)
 	}
-	logs := chainAccessLogsByLeg(bootstrapTree(t))
+	tree := bootstrapTree(t)
+	// Without an admin layer, /runtime_modify fails and the keys keep their
+	// defaults.
+	if !slices.ContainsFunc(list(child(tree, "layered_runtime"), "layers"), func(l node) bool {
+		_, ok := l["admin_layer"]
+		return ok
+	}) {
+		t.Error("layered_runtime has no admin_layer, so /runtime_modify cannot set access_log.min_status or access_log.sample")
+	}
+	logs := chainAccessLogsByLeg(tree)
 	sampledLegs := []string{"mitm", "cleartext"}
 	for _, leg := range sampledLegs {
 		t.Run(leg, func(t *testing.T) {
@@ -245,5 +255,19 @@ func TestEgressManifestsLogPathsWithoutTheQuery(t *testing.T) {
 	walk(bootstrapTree(t), false)
 	if formats == 0 {
 		t.Fatal("no access log formats found; the manifest changed shape and this test is checking nothing")
+	}
+}
+
+func TestEgressManifestsConnectAccessLogIncludesProtocol(t *testing.T) {
+	t.Parallel()
+	logs := chainAccessLogsByLeg(bootstrapTree(t))["connect"]
+	if len(logs) == 0 {
+		t.Fatal("no connect access log found; the manifest changed shape and this test is checking nothing")
+	}
+	for i, al := range logs {
+		format := str(child(child(child(al, "typed_config"), "log_format"), "text_format_source"), "inline_string")
+		if !strings.Contains(format, "protocol=%PROTOCOL%") {
+			t.Errorf("connect access_log[%d] format %q does not log protocol=%%PROTOCOL%%", i, format)
+		}
 	}
 }

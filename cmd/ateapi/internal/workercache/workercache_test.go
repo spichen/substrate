@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,13 +19,14 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 	"google.golang.org/protobuf/testing/protocmp"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
@@ -56,7 +57,7 @@ func TestCache_SyncsOnStart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Workers: %v", err)
 	}
-	if diff := cmp.Diff([]*ateapipb.Worker{w1, w2}, got, protocmp.Transform(), workerSortOpt); diff != "" {
+	if diff := cmp.Diff([]*ateapi.Worker{w1, w2}, got, protocmp.Transform(), workerSortOpt); diff != "" {
 		t.Errorf("workers mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -97,7 +98,7 @@ func TestCache_CreatedEvent(t *testing.T) {
 	}, 2*time.Second)
 
 	got, _ := c.Workers()
-	if diff := cmp.Diff([]*ateapipb.Worker{w}, got, protocmp.Transform(), workerSortOpt); diff != "" {
+	if diff := cmp.Diff([]*ateapi.Worker{w}, got, protocmp.Transform(), workerSortOpt); diff != "" {
 		t.Errorf("workers mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -113,7 +114,7 @@ func TestCache_UpdatedEvent_NewerVersionApplied(t *testing.T) {
 	}
 
 	updated := makeWorker("ns", "pod1", 2)
-	updated.Status.Allocated = &ateapipb.WorkerResources{Actors: 1}
+	updated.Status.Allocated = &ateapi.WorkerResources{Actors: 1}
 	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: updated})
 
 	eventually(t, func() bool {
@@ -125,7 +126,7 @@ func TestCache_UpdatedEvent_NewerVersionApplied(t *testing.T) {
 	}, 2*time.Second)
 
 	got, _ := c.Workers()
-	if diff := cmp.Diff([]*ateapipb.Worker{updated}, got, protocmp.Transform(), workerSortOpt); diff != "" {
+	if diff := cmp.Diff([]*ateapi.Worker{updated}, got, protocmp.Transform(), workerSortOpt); diff != "" {
 		t.Errorf("workers mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -142,7 +143,7 @@ func TestCache_UpdatedEvent_OlderVersionIgnored(t *testing.T) {
 
 	// Send a stale update followed by a sentinel we can detect.
 	stale := makeWorker("ns", "pod1", 3)
-	stale.Status.Allocated = &ateapipb.WorkerResources{Actors: 7}
+	stale.Status.Allocated = &ateapi.WorkerResources{Actors: 7}
 	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: stale})
 
 	sentinel := makeWorker("ns", "pod2", 1)
@@ -155,7 +156,7 @@ func TestCache_UpdatedEvent_OlderVersionIgnored(t *testing.T) {
 	}, 2*time.Second)
 
 	got, _ := c.Workers()
-	if diff := cmp.Diff([]*ateapipb.Worker{w, sentinel}, got, protocmp.Transform(), workerSortOpt); diff != "" {
+	if diff := cmp.Diff([]*ateapi.Worker{w, sentinel}, got, protocmp.Transform(), workerSortOpt); diff != "" {
 		t.Errorf("workers mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -173,7 +174,7 @@ func TestCache_DeletedEvent(t *testing.T) {
 	// Delete events carry only the name.
 	fs.send(store.WorkerEvent{
 		Type:   store.WorkerEventDeleted,
-		Worker: &ateapipb.Worker{Metadata: &ateapipb.ResourceMetadata{Name: workerName("ns", "pod1")}},
+		Worker: &ateapi.Worker{Metadata: &ateapi.ResourceMetadata{Name: workerName("ns", "pod1")}},
 	})
 
 	eventually(t, func() bool {
@@ -204,7 +205,7 @@ func TestCache_Disconnect_ResyncsWithFreshSnapshot(t *testing.T) {
 	}, 2*time.Second)
 
 	got, _ := c.Workers()
-	if diff := cmp.Diff([]*ateapipb.Worker{w1, w2}, got, protocmp.Transform(), workerSortOpt); diff != "" {
+	if diff := cmp.Diff([]*ateapi.Worker{w1, w2}, got, protocmp.Transform(), workerSortOpt); diff != "" {
 		t.Errorf("workers after resync (-want +got):\n%s", diff)
 	}
 }
@@ -313,7 +314,7 @@ func TestCache_Relist_RecoversFromMissedCreate(t *testing.T) {
 	}, 2*time.Second)
 
 	got, _ := c.Workers()
-	if diff := cmp.Diff([]*ateapipb.Worker{w1, w2}, got, protocmp.Transform(), workerSortOpt); diff != "" {
+	if diff := cmp.Diff([]*ateapi.Worker{w1, w2}, got, protocmp.Transform(), workerSortOpt); diff != "" {
 		t.Errorf("workers after relist (-want +got):\n%s", diff)
 	}
 }
@@ -338,7 +339,7 @@ func TestCache_Relist_RecoversFromMissedDelete(t *testing.T) {
 	}, 2*time.Second)
 
 	got, _ := c.Workers()
-	if diff := cmp.Diff([]*ateapipb.Worker{w1}, got, protocmp.Transform(), workerSortOpt); diff != "" {
+	if diff := cmp.Diff([]*ateapi.Worker{w1}, got, protocmp.Transform(), workerSortOpt); diff != "" {
 		t.Errorf("workers after relist (-want +got):\n%s", diff)
 	}
 }
@@ -369,7 +370,7 @@ func TestCache_Relist_FailureIsNonFatal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Workers: %v", err)
 	}
-	if diff := cmp.Diff([]*ateapipb.Worker{w1}, workers, protocmp.Transform(), workerSortOpt); diff != "" {
+	if diff := cmp.Diff([]*ateapi.Worker{w1}, workers, protocmp.Transform(), workerSortOpt); diff != "" {
 		t.Errorf("workers mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -377,14 +378,15 @@ func TestCache_Relist_FailureIsNonFatal(t *testing.T) {
 type fakeStore struct {
 	store.Interface
 
-	mu      sync.Mutex
-	workers []*ateapipb.Worker
-	watchCh chan store.WorkerEvent
-	listErr error // if set, ListWorkers returns it
-	closes  int   // number of times a returned watch was Closed
+	mu        sync.Mutex
+	workers   []*ateapi.Worker
+	watchCh   chan store.WorkerEvent
+	listErr   error       // if set, ListWorkers returns it
+	closes    int         // number of times a returned watch was Closed
+	listTimes []time.Time // timestamps of ListWorkers calls
 }
 
-func newFakeStore(workers ...*ateapipb.Worker) *fakeStore {
+func newFakeStore(workers ...*ateapi.Worker) *fakeStore {
 	return &fakeStore{
 		workers: workers,
 		watchCh: make(chan store.WorkerEvent, 16),
@@ -401,15 +403,24 @@ func (f *fakeStore) WatchWorkers(_ context.Context) (*store.WorkerWatch, error) 
 	}), nil
 }
 
-func (f *fakeStore) ListWorkers(_ context.Context, _ store.ListOptions) (store.ListResponse[*ateapipb.Worker], error) {
+func (f *fakeStore) ListWorkers(_ context.Context, _ store.ListOptions) (store.ListResponse[*ateapi.Worker], error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listTimes = append(f.listTimes, time.Now())
 	if f.listErr != nil {
-		return store.ListResponse[*ateapipb.Worker]{}, f.listErr
+		return store.ListResponse[*ateapi.Worker]{}, f.listErr
 	}
-	out := make([]*ateapipb.Worker, len(f.workers))
+	out := make([]*ateapi.Worker, len(f.workers))
 	copy(out, f.workers)
-	return store.ListResponse[*ateapipb.Worker]{Items: out}, nil
+	return store.ListResponse[*ateapi.Worker]{Items: out}, nil
+}
+
+func (f *fakeStore) recordedListTimes() []time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]time.Time, len(f.listTimes))
+	copy(out, f.listTimes)
+	return out
 }
 
 func (f *fakeStore) send(event store.WorkerEvent) {
@@ -419,7 +430,7 @@ func (f *fakeStore) send(event store.WorkerEvent) {
 	ch <- event
 }
 
-func (f *fakeStore) setWorkers(workers ...*ateapipb.Worker) {
+func (f *fakeStore) setWorkers(workers ...*ateapi.Worker) {
 	f.mu.Lock()
 	f.workers = workers
 	f.mu.Unlock()
@@ -439,21 +450,21 @@ func workerName(namespace, pod string) string {
 	return "uid-" + namespace + "-" + pod
 }
 
-func makeWorker(namespace, pod string, version int64) *ateapipb.Worker {
-	return &ateapipb.Worker{
-		Metadata: &ateapipb.ResourceMetadata{
+func makeWorker(namespace, pod string, version int64) *ateapi.Worker {
+	return &ateapi.Worker{
+		Metadata: &ateapi.ResourceMetadata{
 			Name:    workerName(namespace, pod),
 			Version: version,
 		},
 		WorkerNamespace: namespace,
 		WorkerPod:       pod,
 		WorkerPodUid:    workerName(namespace, pod),
-		Status:          &ateapipb.WorkerStatus{},
+		Status:          &ateapi.WorkerStatus{},
 	}
 }
 
 // workerSortOpt compares workers ignoring ordering.
-var workerSortOpt = cmpopts.SortSlices(func(a, b *ateapipb.Worker) bool {
+var workerSortOpt = cmpopts.SortSlices(func(a, b *ateapi.Worker) bool {
 	if a.GetWorkerNamespace() != b.GetWorkerNamespace() {
 		return a.GetWorkerNamespace() < b.GetWorkerNamespace()
 	}
@@ -482,7 +493,7 @@ func TestCache_WatchEventsAreFenced(t *testing.T) {
 	}
 
 	updated := makeWorker("ns", "pod1", 2)
-	updated.Status.Allocated = &ateapipb.WorkerResources{Actors: 1}
+	updated.Status.Allocated = &ateapi.WorkerResources{Actors: 1}
 	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: updated})
 	eventually(t, func() bool {
 		w, err := c.Worker(workerName("ns", "pod1"))
@@ -512,10 +523,10 @@ func TestCache_WatchEventsAreFenced(t *testing.T) {
 // handlerRecorder records the Workers a Cache handler is called with.
 type handlerRecorder struct {
 	mu   sync.Mutex
-	seen []*ateapipb.Worker
+	seen []*ateapi.Worker
 }
 
-func (h *handlerRecorder) handle(w *ateapipb.Worker) {
+func (h *handlerRecorder) handle(w *ateapi.Worker) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.seen = append(h.seen, w)
@@ -607,4 +618,139 @@ func TestCache_AddHandler_SeesRelistChanges(t *testing.T) {
 	if diff := cmp.Diff([]int64{1}, h.versions(workerName("ns", "pod3"))); diff != "" {
 		t.Errorf("pod3 versions (-want +got):\n%s", diff)
 	}
+}
+
+func TestNew_PanicsOnNonPositiveRelistInterval(t *testing.T) {
+	for _, interval := range []time.Duration{0, -time.Second} {
+		t.Run(interval.String(), func(t *testing.T) {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("New(store, %v) did not panic, want panic", interval)
+				}
+			}()
+			workercache.New(newFakeStore(), interval)
+		})
+	}
+}
+
+func TestCache_Relist_JitteredInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			interval    = 5 * time.Minute
+			maxInterval = interval + interval/5
+		)
+		fs := newFakeStore(makeWorker("ns", "pod1", 1))
+		c := workercache.New(fs, interval)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		if err := c.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		// No periodic relist should fire before the base interval elapses.
+		time.Sleep(interval - time.Nanosecond)
+		synctest.Wait()
+		if got := len(fs.recordedListTimes()); got != 1 {
+			t.Fatalf("ListWorkers calls before base interval = %d, want 1 (initial sync only)", got)
+		}
+
+		// Advance across enough virtual time for at least 20 periodic relists.
+		time.Sleep(20 * maxInterval)
+		synctest.Wait()
+
+		times := fs.recordedListTimes()
+		if len(times) < 21 {
+			t.Fatalf("ListWorkers calls = %d, want at least 21", len(times))
+		}
+		seen := make(map[time.Duration]struct{})
+		for i := 1; i < len(times); i++ {
+			d := times[i].Sub(times[i-1])
+			if d < interval || d > maxInterval {
+				t.Fatalf("relist #%d interval = %v, want in [%v, %v]", i, d, interval, maxInterval)
+			}
+			seen[d] = struct{}{}
+		}
+		if len(seen) < 2 {
+			t.Fatalf("expected jittered relist intervals to vary, got only %d distinct value(s)", len(seen))
+		}
+	})
+}
+
+func TestCache_Relist_ResetsTimerAfterDisconnectResync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			interval    = 5 * time.Minute
+			maxInterval = interval + interval/5
+		)
+		w1 := makeWorker("ns", "pod1", 1)
+		fs := newFakeStore(w1)
+		c := workercache.New(fs, interval)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		if err := c.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		// Disconnect near the end of the first interval; resync runs a full
+		// relist and must push the next periodic relist out by a fresh interval.
+		time.Sleep(4 * time.Minute)
+		fs.disconnect()
+		synctest.Wait()
+
+		fs.mu.Lock()
+		closes := fs.closes
+		fs.mu.Unlock()
+		if closes != 1 {
+			t.Fatalf("watch closes after disconnect = %d, want 1", closes)
+		}
+		if got := len(fs.recordedListTimes()); got != 2 {
+			t.Fatalf("ListWorkers calls after resync = %d, want 2", got)
+		}
+
+		// Add w2 silently and advance 4 more minutes (to t0+8m, well past the
+		// original t0+6m upper bound). No periodic relist should fire yet.
+		w2 := makeWorker("ns", "pod2", 1)
+		fs.setWorkers(w1, w2)
+		time.Sleep(4 * time.Minute)
+		synctest.Wait()
+
+		if got := len(fs.recordedListTimes()); got != 2 {
+			t.Fatalf("ListWorkers calls 4m after resync = %d, want 2 (timer should have reset on resync)", got)
+		}
+		got, err := c.Workers()
+		if err != nil {
+			t.Fatalf("Workers: %v", err)
+		}
+		if diff := cmp.Diff([]*ateapi.Worker{w1}, got, protocmp.Transform(), workerSortOpt); diff != "" {
+			t.Errorf("workers before reset relist (-want +got):\n%s", diff)
+		}
+
+		// Advance past resync + maxInterval (4m + 6m = 10m from t0); the
+		// periodic relist must fire and pick up w2.
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+
+		times := fs.recordedListTimes()
+		if len(times) != 3 {
+			t.Fatalf("ListWorkers calls after reset interval = %d, want 3", len(times))
+		}
+		if d := times[2].Sub(times[1]); d < interval || d > maxInterval {
+			t.Fatalf("periodic relist delay after resync = %v, want in [%v, %v]", d, interval, maxInterval)
+		}
+		got, err = c.Workers()
+		if err != nil {
+			t.Fatalf("Workers: %v", err)
+		}
+		if diff := cmp.Diff([]*ateapi.Worker{w1, w2}, got, protocmp.Transform(), workerSortOpt); diff != "" {
+			t.Errorf("workers after periodic relist (-want +got):\n%s", diff)
+		}
+	})
 }

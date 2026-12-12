@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,13 +26,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
-// relistPageSize is the page size used for the relist.
-const relistPageSize = 1000
+const (
+	// relistPageSize is the page size used for the relist.
+	relistPageSize = 1000
+
+	// relistJitterFactor spreads periodic relists across [1.0, 1.0+factor] of
+	// relistInterval so multiple ate-api-server replicas started together do not
+	// stampede PostgreSQL with synchronized full-table ListWorkers scans.
+	relistJitterFactor = 0.2
+)
 
 // Cache maintains an in-memory snapshot of all workers.
 //
@@ -43,8 +50,8 @@ type Cache struct {
 	relistInterval time.Duration
 
 	mu       sync.RWMutex
-	workers  map[string]*ateapipb.Worker
-	handlers []func(*ateapipb.Worker)
+	workers  map[string]*ateapi.Worker
+	handlers []func(*ateapi.Worker)
 
 	ready atomic.Bool
 }
@@ -54,10 +61,10 @@ type Cache struct {
 // finds new or at a different version, so a change a missed event carried
 // still reaches it. It runs on the goroutine applying the change and must not
 // block.
-func (c *Cache) AddHandler(handler func(*ateapipb.Worker)) {
+func (c *Cache) AddHandler(handler func(*ateapi.Worker)) {
 	c.mu.Lock()
 	c.handlers = append(c.handlers, handler)
-	current := make([]*ateapipb.Worker, 0, len(c.workers))
+	current := make([]*ateapi.Worker, 0, len(c.workers))
 	for _, w := range c.workers {
 		current = append(current, w)
 	}
@@ -68,7 +75,7 @@ func (c *Cache) AddHandler(handler func(*ateapipb.Worker)) {
 }
 
 // notify calls handlers with each of workers.
-func notify(handlers []func(*ateapipb.Worker), workers ...*ateapipb.Worker) {
+func notify(handlers []func(*ateapi.Worker), workers ...*ateapi.Worker) {
 	for _, h := range handlers {
 		for _, w := range workers {
 			h(w)
@@ -76,14 +83,18 @@ func notify(handlers []func(*ateapipb.Worker), workers ...*ateapipb.Worker) {
 	}
 }
 
-// New creates a Cache backed by a given store. relistInterval controls how
-// often the cache performs a full ListWorkers to recover from state drifts
-// caused by missing WorkerWatch events.
+// New creates a Cache backed by a given store. relistInterval must be positive
+// and controls how often the cache performs a full ListWorkers to recover from
+// state drifts caused by missing WorkerWatch events (jittered up to +20% to
+// avoid synchronized relists across replicas).
 func New(store workerListWatcher, relistInterval time.Duration) *Cache {
+	if relistInterval <= 0 {
+		panic(fmt.Sprintf("workercache: relistInterval must be positive, got %v", relistInterval))
+	}
 	return &Cache{
 		store:          store,
 		relistInterval: relistInterval,
-		workers:        make(map[string]*ateapipb.Worker),
+		workers:        make(map[string]*ateapi.Worker),
 	}
 }
 
@@ -91,7 +102,7 @@ func New(store workerListWatcher, relistInterval time.Duration) *Cache {
 // package and nothing more.
 type workerListWatcher interface {
 	WatchWorkers(ctx context.Context) (*store.WorkerWatch, error)
-	ListWorkers(ctx context.Context, opts store.ListOptions) (store.ListResponse[*ateapipb.Worker], error)
+	ListWorkers(ctx context.Context, opts store.ListOptions) (store.ListResponse[*ateapi.Worker], error)
 }
 
 // Start syncs the cache synchronously, then spawns a background goroutine
@@ -111,13 +122,13 @@ func (c *Cache) Start(ctx context.Context) error {
 // slice and its elements must not be modified by the caller. Returns an error
 // if the cache is not ready (brief window during reconnect); callers are
 // expected to retry.
-func (c *Cache) Workers() ([]*ateapipb.Worker, error) {
+func (c *Cache) Workers() ([]*ateapi.Worker, error) {
 	if !c.ready.Load() {
 		return nil, fmt.Errorf("worker cache not ready")
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	out := make([]*ateapipb.Worker, 0, len(c.workers))
+	out := make([]*ateapi.Worker, 0, len(c.workers))
 	for _, w := range c.workers {
 		out = append(out, w)
 	}
@@ -125,7 +136,7 @@ func (c *Cache) Workers() ([]*ateapipb.Worker, error) {
 }
 
 // Worker returns the worker with the given name.
-func (c *Cache) Worker(name string) (*ateapipb.Worker, error) {
+func (c *Cache) Worker(name string) (*ateapi.Worker, error) {
 	if !c.ready.Load() {
 		return nil, fmt.Errorf("worker cache not ready")
 	}
@@ -161,7 +172,7 @@ func (c *Cache) sync(ctx context.Context) (*store.WorkerWatch, error) {
 }
 
 func (c *Cache) relist(ctx context.Context) error {
-	var workers []*ateapipb.Worker
+	var workers []*ateapi.Worker
 	pageToken := ""
 	for {
 		page, err := c.store.ListWorkers(ctx, store.ListOptions{PageSize: relistPageSize, PageToken: pageToken})
@@ -174,12 +185,12 @@ func (c *Cache) relist(ctx context.Context) error {
 		}
 		pageToken = page.NextPageToken
 	}
-	newMap := make(map[string]*ateapipb.Worker, len(workers))
+	newMap := make(map[string]*ateapi.Worker, len(workers))
 	for _, w := range workers {
 		newMap[workerKey(w)] = w
 	}
 	c.mu.Lock()
-	var changed []*ateapipb.Worker
+	var changed []*ateapi.Worker
 	for key, w := range newMap {
 		old, ok := c.workers[key]
 		if !ok || old.GetMetadata().GetVersion() != w.GetMetadata().GetVersion() {
@@ -194,9 +205,13 @@ func (c *Cache) relist(ctx context.Context) error {
 	return nil
 }
 
+func (c *Cache) nextRelistDelay() time.Duration {
+	return wait.Jitter(c.relistInterval, relistJitterFactor)
+}
+
 func (c *Cache) watchEvents(ctx context.Context, watch *store.WorkerWatch) {
-	ticker := time.NewTicker(c.relistInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(c.nextRelistDelay())
+	defer timer.Stop()
 	for {
 		select {
 		case event, ok := <-watch.Events:
@@ -212,13 +227,17 @@ func (c *Cache) watchEvents(ctx context.Context, watch *store.WorkerWatch) {
 					return // context cancelled
 				}
 				c.ready.Store(true)
+				// resync just completed a full relist; push the next periodic
+				// relist out by a fresh jittered interval.
+				timer.Reset(c.nextRelistDelay())
 			} else {
 				c.applyEvent(event)
 			}
-		case <-ticker.C:
+		case <-timer.C:
 			if err := c.relist(ctx); err != nil {
 				slog.WarnContext(ctx, "worker cache: periodic relist failed", slog.Any("err", err))
 			}
+			timer.Reset(c.nextRelistDelay())
 		case <-ctx.Done():
 			c.ready.Store(false)
 			watch.Close()
@@ -250,7 +269,7 @@ func (c *Cache) resync(ctx context.Context) *store.WorkerWatch {
 func (c *Cache) applyEvent(event store.WorkerEvent) {
 	key := workerKey(event.Worker)
 	c.mu.Lock()
-	var handlers []func(*ateapipb.Worker)
+	var handlers []func(*ateapi.Worker)
 	switch event.Type {
 	case store.WorkerEventDeleted:
 		delete(c.workers, key)
@@ -265,6 +284,6 @@ func (c *Cache) applyEvent(event store.WorkerEvent) {
 	notify(handlers, event.Worker)
 }
 
-func workerKey(w *ateapipb.Worker) string {
+func workerKey(w *ateapi.Worker) string {
 	return w.GetMetadata().GetName()
 }

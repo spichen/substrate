@@ -24,9 +24,10 @@ What it buys, concretely:
   single-digit milliseconds on warm nodes.
 - Layers shared between images are **downloaded and unpacked once per
   node**, not once per image; actors sharing layers also share page cache.
-- The cache is **on disk and survives atelet restarts and node reboots**
-  (the old in-memory cache was lost on every restart, and its unbounded heap
-  retention could OOM atelet — #437).
+- The cache is **on disk and survives atelet restarts** (the old in-memory
+  cache was lost on every restart, and its unbounded heap retention could OOM
+  atelet — #437). Its writes aren't synced, so atelet empties it at startup
+  after a node reboot.
 - **Tag refs are cacheable**: a tag costs one `HEAD` request to resolve to a
   manifest digest (the only safe cache key for mutable tags); digest refs
   hit the cache with zero network I/O.
@@ -36,14 +37,18 @@ What it buys, concretely:
 ## The privilege split
 
 The design is shaped by an existing substrate boundary: **atelet runs as
-plain root with every Linux capability dropped** ("atelet does no mounts" —
-see `manifests/ate-install/atelet.yaml`), while the **worker pods are
-privileged** and own all mounts on the node. The module is split accordingly:
+root with every Linux capability dropped but a few for files other users
+own** ("atelet does no mounts" — see
+[`manifests/ate-install/atelet.yaml`](../../manifests/ate-install/atelet.yaml),
+which gives the reason for each), while the **worker pods** keep
+`CAP_SYS_ADMIN` and set up the rootfs mounts (see
+[Worker security](../../docs/reference/api-guide.md#worker-security)). The
+module is split accordingly:
 
 | Half | Runs in | Files | Needs |
 |---|---|---|---|
-| Store: pull, parse, unpack, record | atelet | `imagecache.go`, `unpack.go`, `spec.go` (portable) | nothing but file I/O |
-| Consumer: finalize, mount, unmount | ateworker-gvisor / ateworker-microvm | `bundle_linux.go` (`//go:build linux`) | `CAP_MKNOD`, `CAP_SYS_ADMIN` |
+| Store: pull, parse, unpack, record | atelet | `imagecache.go`, `unpack.go`, `spec.go` (portable) | file I/O; `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_FSETID` |
+| Consumer: finalize, mount, unmount | ateworker-gvisor / ateworker-microvm | `bundle_linux.go` (`//go:build linux`) | `CAP_SYS_ADMIN` (0:0 whiteouts need no `CAP_MKNOD` since Linux 5.8) |
 
 The two halves communicate through the filesystem only: the shared cache
 directory (on the `/var/lib/ate` hostPath, so the same absolute
@@ -51,21 +56,24 @@ paths resolve in every pod) and a small per-bundle spec file.
 
 Because the consumer mounts the overlay **in its own mount namespace** —
 exactly where the workload resolves it (runsc's gofer for gVisor, virtiofsd
-for the micro-VM) — no Kubernetes mount-propagation configuration is needed
+for the microVM) — no Kubernetes mount-propagation configuration is needed
 anywhere.
 
 ## On-disk layout
 
 ```
 <cache-root>/                        default: /var/lib/ate/image-cache
-  version                            layout version marker ("2")
+  version                            layout version marker ("3")
   layers/sha256/<diffid-hex>/
       fs/                            the unpacked layer tree (an overlay lowerdir)
       whiteouts.json                 whiteout state recorded at unpack time
       finalized                      marker written by FinalizeLayer (consumer side)
-      size                           byte count recorded at unpack (lazily
+      allocated                      disk blocks the fs tree allocates, in
+                                     bytes, recorded at unpack (lazily
                                      backfilled for older layers), so sizing
                                      the pool never walks trees
+      size                           tar-stream length, still written so an
+                                     older atelet finds it after a rollback
   layers/sha256/.tmp-*/              in-flight unpack (swept at startup)
   layers/sha256/.rm-*/               retired by eviction, awaiting async
                                      removal (swept at startup)
@@ -100,11 +108,18 @@ layer diffIDs in order — layers shared by N images exist once.
    confinement (path traversal and symlink/hardlink escapes are refused),
    "later entry wins" within a layer, read-only-dir handling that works
    without `CAP_DAC_OVERRIDE`, and creation of parent directories that the
-   layer tar omits (they may exist only in lower layers). Character and
-   block device nodes are skipped (atelet runs without `CAP_MKNOD` and the
-   runtime mounts `/dev`). Whiteout entries (`.wh.*`) are **not** written
-   into the tree — overlayfs whiteouts are char devices atelet cannot
-   create — they are recorded in `whiteouts.json` for the consumer to
+   layer tar omits (they may exist only in lower layers). Every entry keeps
+   the numeric owner and the exact mode its tar header records, setuid,
+   setgid and sticky bits included, as containerd and moby apply them
+   (see `unpackLayer` for how a failed chown or chmod is handled). A root
+   atelet inside a user namespace (rootless or userns-remapped nodes) can
+   only give files to uids and gids the namespace maps, so a layer with an
+   owner outside that range fails to unpack, as it does under rootless
+   Docker. Character and block device nodes are skipped (atelet runs
+   without `CAP_MKNOD` and the runtime mounts `/dev`). Whiteout entries
+   (`.wh.*`) are **not** written into the tree: opaque directories need
+   `trusted.*` xattrs (`CAP_SYS_ADMIN`), which atelet lacks, so the
+   whiteout state is recorded in `whiteouts.json` for the consumer to
    materialize.
 5. **Verify** before the layer enters the pool. Images share layers by
    diffID, but each image's author chooses the diffIDs in its config. So
@@ -116,7 +131,8 @@ layer diffIDs in order — layers shared by N images exist once.
    A layer already in the pool is reused without re-hashing, because it
    was checked when it was written. The reusing image's own blob is never
    downloaded, so it is never checked. atelet refuses a layout version 1
-   pool, whose layers may not have been checked.
+   pool, whose layers may not have been checked, and a version 2 pool,
+   whose layers are root-owned without setuid, setgid or sticky bits.
 6. **Record**: the image config + diffID list is written under the
    requested digest (and the per-platform child digest for multi-arch refs).
 
@@ -129,7 +145,7 @@ bundle-local `rootfs/`, `upper/`, and `work/` directories.
 ## Compose path (ateworker: `SetupBundleRootfs`)
 
 Called immediately before `runsc create`/`runsc restore` (gVisor) and before
-staging the virtio-fs lower (micro-VM):
+staging the virtio-fs lower (microVM):
 
 1. **`FinalizeLayer`** for each referenced layer — materializes the recorded
    whiteouts as 0:0 char devices (`mknod`) and opaque dirs as
@@ -145,8 +161,8 @@ staging the virtio-fs lower (micro-VM):
    The mount uses the new mount API (`fsopen` + one `fsconfig` `lowerdir+`
    append per layer) rather than `mount(2)`, whose single-page option-string
    cap the digest-derived layer paths would hit at ~34 layers. **Minimum
-   supported kernel: Linux 6.5** (`lowerdir+`); every current GKE channel
-   ships ≥ 6.6 (Stable: COS 121 LTS).
+   supported kernel: Linux 6.7, or 6.6.23** (`lowerdir+`, backported to
+   6.6.y).
 3. **ExtraDirs** are created through the mount (landing in the upper), again
    under `os.Root` confinement.
 4. **Implicit-parent metadata repair.** A layer tar routinely omits entries
@@ -170,14 +186,14 @@ rootfs with ExtraDirs and no mount.
 Actor semantics are unchanged from the untar era: the upper is wiped by
 atelet's `resetActorDirs` between runs, so every run still starts from a
 bit-exact, pristine image rootfs — it just costs a mount instead of an
-extraction. The micro-VM path is nearly untouched: it bind-mounts the (now
+extraction. The microVM path is nearly untouched: it bind-mounts the (now
 overlay-composed) bundle rootfs into virtiofsd's shared dir and the guest
 keeps building its own tmpfs upper, as before.
 
-**Teardown**: `UnmountAllUnder(bundleDir)` lazily detaches every mount below
-an actor's bundle directory (via `/proc/self/mountinfo`) before atelet wipes
-it — called from the checkpoint cleanup path in ateworker-gvisor and
-`teardownActor` in ateworker-microvm.
+**Teardown**: `UnmountBundlesUnder(bundleDir)` lazily detaches the rootfs and
+image volume mounts in each of an actor's bundles (checked with `statx`
+`STATX_ATTR_MOUNT_ROOT`) before atelet wipes them. Both worker runtimes call it
+on teardown and setup failure paths.
 
 ## Garbage collection
 
@@ -185,7 +201,8 @@ it — called from the checkpoint cleanup path in ateworker-gvisor and
 (`--image-cache-gc-period`, default 5m; `0` disables the periodic pass,
 but startup orphan recovery still runs at every atelet start). Each tick
 measures the cache volume with `statfs` and the pool's own size from the
-per-layer `size` files, then computes a byte target: free down to
+per-layer `allocated` files (disk blocks, so they roughly compare with
+`statfs`), then computes a byte target: free down to
 `--image-cache-low-percent` when volume usage reaches
 `--image-cache-high-percent`, and/or down to `--image-cache-max-bytes` —
 **capped at the pool's own size**, because this cache is one tenant of a
@@ -193,6 +210,23 @@ shared volume and an uncapped target would evict the whole cache trying
 to fix disk pressure it didn't cause. `--image-cache-gc-dry-run`
 computes and logs every decision while mutating nothing: the
 recommended way to soak the policy on a live fleet.
+
+The `allocated` files measure each layer's `fs` tree. They leave out the
+layer's own directory and metadata files, a few KiB per layer. They also leave
+out parent directories that `FinalizeLayer` creates later for whiteouts, a few
+KiB on a layer of only whiteouts. They assume `st_blocks` counts blocks before
+writeback, as ext4, XFS and btrfs do. On ZFS a layer measured right after
+unpack can read low. On compressed btrfs `st_blocks` counts uncompressed
+bytes, so a layer reads high.
+
+A layer with no `allocated` file, from an older atelet, is measured during
+the pass without writing, and its file is written after eviction. Writing
+marks a layer as recently used for one min-age window, so writing first would
+keep every older layer from being evicted on the first pass after an upgrade.
+A dry run measures the same way and writes nothing. This assumes
+`--image-cache-gc-period` is at least `--image-cache-min-age`, as the defaults
+are. With a shorter period, the pass after a save finds the saved layers still
+fresh, and deletes and restores their image records once more.
 
 Two caveats on those numbers. The cap is the pool's *total* size, not
 the evictable subset (rooted and fresh layers can never be freed), so
@@ -286,9 +320,8 @@ restructuring.
 - Portable unit tests (run everywhere, including macOS): the unpack security
   suite (traversal, symlink/hardlink escape, whiteout capture, later-entry-
   wins, read-only dirs, missing parents), spec round-trips, overlay option
-  assembly (including duplicate-layer dedup), mountinfo parsing, ref
-  rewriting, options. End-to-end pull tests run against an in-memory
-  registry (`pkg/registry`).
+  assembly (including duplicate-layer dedup), ref rewriting, options.
+  End-to-end pull tests run against an in-memory registry (`pkg/registry`).
 - Linux-tagged tests (`bundle_linux_test.go`): unprivileged ones cover
   escape rejection and specless/zero-layer compose; root-gated ones execute
   the real `mknod`/xattr materialization and a full mount → write-isolation

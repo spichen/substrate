@@ -42,7 +42,7 @@ flowchart LR
     end
 
     subgraph pod["atenet-router pod — pinned to envoyCpu CPUs"]
-        envoy["envoy :8080<br/>--concurrency envoyCpu"]
+        envoy["envoy :8443<br/>--concurrency envoyCpu"]
         extproc["atenet-router sidecar<br/>ext_proc routing decision"]
         envoy -->|request headers| extproc
         extproc -->|x-ate-original-dst| envoy
@@ -54,7 +54,7 @@ flowchart LR
         atunnel["atunnel :443"] --> glutton["glutton actor<br/>POST /ping :80"]
     end
 
-    svc -->|"HTTP :80<br/>ate-target-actor"| envoy
+    svc -->|"mTLS :443<br/>ate-target-actor"| envoy
     extproc -->|ResumeActor| ateapi
     envoy -->|"mTLS :443"| atunnel
 ```
@@ -120,7 +120,7 @@ requests 2×`envoyCpu` CPUs; the runner requests `clientConcurrency`+1).
 
 ```bash
 # .ate-dev-env.sh at the repo root, then:
-hack/install-ate.sh deploy ate-system \
+go run ./cmd/ate-setup deploy ate-system \
   --credential-provider='{"name":"k8s.io"}' \
   --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/benchmarking/sa/benchmark-runner
 benchmarking/workloads/deploy.sh --deploy --worker-count 50 --sandbox-class gvisor
@@ -149,7 +149,7 @@ Flags: `--envoy-cpu`, `--actors`, `--tail-latency-slo-ms`, `--atespace`,
 Notes:
 
 - The script does not redeploy substrate — if substrate code changed,
-  rerun `hack/install-ate.sh deploy ate-system` first.
+  rerun `go run ./cmd/ate-setup deploy ate-system` first.
 - `--atespace` isolates actor *fleets* between experiments sharing a
   cluster; capacity runs themselves still need the router exclusively
   (the cpu pin is global and the run saturates it).
@@ -168,7 +168,7 @@ Start with `capacity.json`, drill into `stats.jsonl`:
 | `stats.jsonl` | one record per stage: Nighthawk's builtin metrics under `metric_nighthawk.builtin_*` keys (note: `achieved_rps` counts requests *sent*, errors included), status counts, latency percentiles, and the stage's `failed_thresholds` |
 | `results.json` | full session, 1:1 with Nighthawk's output |
 | `spec.textproto`, `output.textproto` | exact Nighthawk input/output, for reproducibility |
-| `status.json`, `logs.txt` | run metadata + process logs |
+| `status.json`, `logs.txt` | run metadata (also written to the `--status-configmap` ConfigMap in `benchmarking` when set) + process logs |
 
 ## Tuning
 

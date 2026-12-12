@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,6 +15,7 @@
 package controllers
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 	"testing"
@@ -30,13 +31,14 @@ import (
 	metav1ac "k8s.io/client-go/applyconfigurations/meta/v1"
 	"k8s.io/utils/ptr"
 
+	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.ate.dev/substrate/internal/deviceplugin"
 	"go.ate.dev/substrate/internal/egresspolicy"
 	"go.ate.dev/substrate/internal/installdefaults"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/testgolden"
 	"go.ate.dev/substrate/internal/workercapacity"
-	atev1alpha1 "go.ate.dev/substrate/pkg/api/v1alpha1"
 )
 
 func TestBuildDeploymentApplyConfig(t *testing.T) {
@@ -74,7 +76,7 @@ func TestBuildDeploymentApplyConfig(t *testing.T) {
 
 	tests := []struct {
 		name string
-		wp   *atev1alpha1.WorkerPool
+		wp   *atev1.WorkerPool
 		want *appsv1ac.DeploymentApplyConfiguration
 	}{
 		{
@@ -84,7 +86,7 @@ func TestBuildDeploymentApplyConfig(t *testing.T) {
 		},
 		{
 			name: "with node selector",
-			wp: testWorkerPoolApplyConfig(&atev1alpha1.WorkerPoolPodTemplate{
+			wp: testWorkerPoolApplyConfig(&atev1.WorkerPoolPodTemplate{
 				NodeSelector: map[string]string{
 					"accelerator": "gpu",
 					"topology":    "high-mem",
@@ -99,7 +101,7 @@ func TestBuildDeploymentApplyConfig(t *testing.T) {
 		},
 		{
 			name: "with tolerations",
-			wp: testWorkerPoolApplyConfig(&atev1alpha1.WorkerPoolPodTemplate{
+			wp: testWorkerPoolApplyConfig(&atev1.WorkerPoolPodTemplate{
 				Tolerations: []corev1.Toleration{toleration},
 			}),
 			want: expectedDeploymentApplyConfig(func(podSpecAC *corev1ac.PodSpecApplyConfiguration) {
@@ -112,13 +114,13 @@ func TestBuildDeploymentApplyConfig(t *testing.T) {
 						WithValue("workerpool").
 						WithEffect(corev1.TaintEffectNoSchedule).
 						WithTolerationSeconds(300),
-					sandboxClassTolerationAC(atev1alpha1.SandboxClassGvisor),
+					sandboxClassTolerationAC(atev1.SandboxClassGvisor),
 				}
 			}),
 		},
 		{
 			name: "with node affinity",
-			wp: testWorkerPoolApplyConfig(&atev1alpha1.WorkerPoolPodTemplate{
+			wp: testWorkerPoolApplyConfig(&atev1.WorkerPoolPodTemplate{
 				NodeAffinity: requiredNodeAffinity,
 			}),
 			want: expectedDeploymentApplyConfig(func(podSpecAC *corev1ac.PodSpecApplyConfiguration) {
@@ -138,7 +140,7 @@ func TestBuildDeploymentApplyConfig(t *testing.T) {
 		},
 		{
 			name: "with priority class name",
-			wp: testWorkerPoolApplyConfig(&atev1alpha1.WorkerPoolPodTemplate{
+			wp: testWorkerPoolApplyConfig(&atev1.WorkerPoolPodTemplate{
 				PriorityClassName: "interactive-workerpool",
 			}),
 			want: expectedDeploymentApplyConfig(func(podSpecAC *corev1ac.PodSpecApplyConfiguration) {
@@ -147,7 +149,7 @@ func TestBuildDeploymentApplyConfig(t *testing.T) {
 		},
 		{
 			name: "with service account name",
-			wp: testWorkerPoolApplyConfig(&atev1alpha1.WorkerPoolPodTemplate{
+			wp: testWorkerPoolApplyConfig(&atev1.WorkerPoolPodTemplate{
 				ServiceAccountName: ptr.To("substrate-worker"),
 			}),
 			want: expectedDeploymentApplyConfig(func(podSpecAC *corev1ac.PodSpecApplyConfiguration) {
@@ -156,7 +158,7 @@ func TestBuildDeploymentApplyConfig(t *testing.T) {
 		},
 		{
 			name: "with resources",
-			wp: testWorkerPoolApplyConfig(&atev1alpha1.WorkerPoolPodTemplate{
+			wp: testWorkerPoolApplyConfig(&atev1.WorkerPoolPodTemplate{
 				Resources: &corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("500m"),
@@ -182,7 +184,7 @@ func TestBuildDeploymentApplyConfig(t *testing.T) {
 		},
 		{
 			name: "with combined scheduling fields",
-			wp: testWorkerPoolApplyConfig(&atev1alpha1.WorkerPoolPodTemplate{
+			wp: testWorkerPoolApplyConfig(&atev1.WorkerPoolPodTemplate{
 				NodeSelector: map[string]string{
 					"accelerator": "gpu",
 					"topology":    "high-mem",
@@ -203,7 +205,7 @@ func TestBuildDeploymentApplyConfig(t *testing.T) {
 						WithValue("workerpool").
 						WithEffect(corev1.TaintEffectNoSchedule).
 						WithTolerationSeconds(300),
-					sandboxClassTolerationAC(atev1alpha1.SandboxClassGvisor),
+					sandboxClassTolerationAC(atev1.SandboxClassGvisor),
 				}
 				podSpecAC.WithPriorityClassName("interactive-workerpool")
 				podSpecAC.WithAffinity(corev1ac.Affinity().WithNodeAffinity(
@@ -224,7 +226,7 @@ func TestBuildDeploymentApplyConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := buildDeploymentApplyConfig(tt.wp, workerOTelSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel)
+			got := buildDeploymentApplyConfig(tt.wp, workerOTelSettings{}, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil)
 			if diff := cmp.Diff(tt.want, got); diff != "" {
 				t.Fatalf("buildDeploymentApplyConfig() mismatch (-want +got):\n%s", diff)
 			}
@@ -233,8 +235,8 @@ func TestBuildDeploymentApplyConfig(t *testing.T) {
 }
 
 func TestBuildDeploymentApplyConfigMetadata(t *testing.T) {
-	wp := testWorkerPoolApplyConfig(&atev1alpha1.WorkerPoolPodTemplate{
-		Labels: map[string]atev1alpha1.WorkerPoolLabelValue{
+	wp := testWorkerPoolApplyConfig(&atev1.WorkerPoolPodTemplate{
+		Labels: map[string]atev1.WorkerPoolLabelValue{
 			"project":             "agent-substrate",
 			"team":                "compute",
 			"ate.dev/worker-pool": "incorrect",
@@ -244,7 +246,7 @@ func TestBuildDeploymentApplyConfigMetadata(t *testing.T) {
 		},
 	})
 
-	got := buildDeploymentApplyConfig(wp, workerOTelSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel)
+	got := buildDeploymentApplyConfig(wp, workerOTelSettings{}, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil)
 	wantLabels := map[string]string{
 		"project":             "agent-substrate",
 		"team":                "compute",
@@ -270,7 +272,7 @@ func TestBuildDeploymentApplyConfigMetadata(t *testing.T) {
 
 // sandboxClassTolerationAC is the toleration applySandboxClassToleration adds
 // for class, in apply-configuration form for cmp against built pod specs.
-func sandboxClassTolerationAC(class atev1alpha1.SandboxClass) corev1ac.TolerationApplyConfiguration {
+func sandboxClassTolerationAC(class atev1.SandboxClass) corev1ac.TolerationApplyConfiguration {
 	return *corev1ac.Toleration().
 		WithKey(sandboxClassTaintKey).
 		WithOperator(corev1.TolerationOpEqual).
@@ -285,24 +287,24 @@ func sandboxClassTolerationAC(class atev1alpha1.SandboxClass) corev1ac.Toleratio
 func TestSandboxClassToleration(t *testing.T) {
 	tests := []struct {
 		name  string
-		class atev1alpha1.SandboxClass
+		class atev1.SandboxClass
 		want  string
 	}{
 		{"gvisor default", "", "gvisor"},
-		{"gvisor explicit", atev1alpha1.SandboxClassGvisor, "gvisor"},
-		{"microvm", atev1alpha1.SandboxClassMicroVM, "microvm"},
+		{"gvisor explicit", atev1.SandboxClassGvisor, "gvisor"},
+		{"microvm", atev1.SandboxClassMicroVM, "microvm"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			wp := testWorkerPoolApplyConfig(&atev1alpha1.WorkerPoolPodTemplate{
+			wp := testWorkerPoolApplyConfig(&atev1.WorkerPoolPodTemplate{
 				Tolerations: []corev1.Toleration{{
 					Key:      "dedicated",
 					Operator: corev1.TolerationOpExists,
 					Effect:   corev1.TaintEffectNoSchedule,
 				}},
 			})
-			wp.Spec.SandboxClasses = []atev1alpha1.WorkerPoolSandboxClass{{Name: tt.class}}
-			ps := buildDeploymentApplyConfig(wp, workerOTelSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).Spec.Template.Spec
+			wp.Spec.SandboxClasses = []atev1.WorkerPoolSandboxClass{{Name: tt.class}}
+			ps := buildDeploymentApplyConfig(wp, workerOTelSettings{}, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).Spec.Template.Spec
 
 			var classValues []string
 			hasTemplateToleration := false
@@ -339,18 +341,18 @@ func TestSandboxClassToleration(t *testing.T) {
 func TestMicroVMPodShape(t *testing.T) {
 	tests := []struct {
 		name        string
-		class       atev1alpha1.SandboxClass
+		class       atev1.SandboxClass
 		wantMicroVM bool
 	}{
 		{"gvisor default", "", false},
-		{"gvisor explicit", atev1alpha1.SandboxClassGvisor, false},
-		{"microvm", atev1alpha1.SandboxClassMicroVM, true},
+		{"gvisor explicit", atev1.SandboxClassGvisor, false},
+		{"microvm", atev1.SandboxClassMicroVM, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			wp := testWorkerPoolApplyConfig(nil)
-			wp.Spec.SandboxClasses = []atev1alpha1.WorkerPoolSandboxClass{{Name: tt.class}}
-			ps := buildDeploymentApplyConfig(wp, workerOTelSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).Spec.Template.Spec
+			wp.Spec.SandboxClasses = []atev1.WorkerPoolSandboxClass{{Name: tt.class}}
+			ps := buildDeploymentApplyConfig(wp, workerOTelSettings{}, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).Spec.Template.Spec
 
 			// /dev/kvm must come from the device plugin, never a hostPath: a
 			// hostPath mount carries no cgroup device allow rule, and the
@@ -431,13 +433,13 @@ func deviceLimit(c corev1ac.ContainerApplyConfiguration, name string) (string, b
 // A pod template's own resource limits must survive the device requests being
 // merged in.
 func TestMicroVMDeviceRequestsPreserveTemplateResources(t *testing.T) {
-	wp := testWorkerPoolApplyConfig(&atev1alpha1.WorkerPoolPodTemplate{
+	wp := testWorkerPoolApplyConfig(&atev1.WorkerPoolPodTemplate{
 		Resources: &corev1.ResourceRequirements{
 			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")},
 		},
 	})
-	wp.Spec.SandboxClasses = []atev1alpha1.WorkerPoolSandboxClass{{Name: atev1alpha1.SandboxClassMicroVM}}
-	c := buildDeploymentApplyConfig(wp, workerOTelSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).Spec.Template.Spec.Containers[0]
+	wp.Spec.SandboxClasses = []atev1.WorkerPoolSandboxClass{{Name: atev1.SandboxClassMicroVM}}
+	c := buildDeploymentApplyConfig(wp, workerOTelSettings{}, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).Spec.Template.Spec.Containers[0]
 
 	if got, ok := deviceLimit(c, string(corev1.ResourceMemory)); !ok || got != "2Gi" {
 		t.Errorf("memory limit = %q (present=%v), want 2Gi", got, ok)
@@ -448,25 +450,32 @@ func TestMicroVMDeviceRequestsPreserveTemplateResources(t *testing.T) {
 }
 
 // TestWorkerSecurityContextByClass asserts no worker runs privileged: every class
-// drops ALL capabilities and adds back an explicit set. Only the micro-VM class
-// gives up the runtime's default seccomp profile, and only so virtiofsd can keep
-// its own sandbox. An empty class defaults to gVisor.
+// drops ALL capabilities and adds back its fixed runtime-specific set. An empty
+// class defaults to gVisor. The expected sets are independent of the production
+// lists so adding an unnecessary capability fails the test.
 func TestWorkerSecurityContextByClass(t *testing.T) {
 	tests := []struct {
 		name     string
-		class    atev1alpha1.SandboxClass
+		class    atev1.SandboxClass
 		wantCaps []corev1.Capability
 		// wantSeccompUnconfined holds for every class: both runsc's and
 		// virtiofsd's sandbox pivot_root(), which the default profile denies.
 		wantSeccompUnconfined bool
 	}{
-		{"gvisor default", "", workerGvisorCapabilities, true},
-		{"gvisor explicit", atev1alpha1.SandboxClassGvisor, workerGvisorCapabilities, true},
-		{"microvm", atev1alpha1.SandboxClassMicroVM, workerMicroVMCapabilities, true},
+		{"gvisor default", "", []corev1.Capability{"NET_ADMIN", "SYS_ADMIN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER", "CHOWN", "NET_RAW", "SETFCAP", "IPC_LOCK"}, true},
+		{"gvisor explicit", atev1.SandboxClassGvisor, []corev1.Capability{"NET_ADMIN", "SYS_ADMIN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER", "CHOWN", "NET_RAW", "SETFCAP", "IPC_LOCK"}, true},
+		{"microvm", atev1.SandboxClassMicroVM, []corev1.Capability{"NET_ADMIN", "SYS_ADMIN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER", "CHOWN", "SETFCAP", "FSETID", "SETPCAP"}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sc := workerSecurityContext(tt.class)
+			wp := testWorkerPoolApplyConfig(nil)
+			if tt.class != "" {
+				wp.Spec.SandboxClasses = []atev1.WorkerPoolSandboxClass{{Name: tt.class}}
+			}
+			sc := buildDeploymentApplyConfig(wp, workerOTelSettings{}, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).Spec.Template.Spec.Containers[0].SecurityContext
+			if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+				t.Errorf("AllowPrivilegeEscalation = %v, want false for every class", sc.AllowPrivilegeEscalation)
+			}
 			if sc.Privileged == nil || *sc.Privileged {
 				t.Errorf("Privileged = %v, want false for every class", sc.Privileged)
 			}
@@ -502,7 +511,7 @@ func TestWorkerSecurityContextByClass(t *testing.T) {
 // TestTerminationGracePeriodSeconds asserts the pod's grace period is hardcoded to 3600s.
 func TestTerminationGracePeriodSeconds(t *testing.T) {
 	wp := testWorkerPoolApplyConfig(nil)
-	ps := buildDeploymentApplyConfig(wp, workerOTelSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).Spec.Template.Spec
+	ps := buildDeploymentApplyConfig(wp, workerOTelSettings{}, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).Spec.Template.Spec
 	if ps.TerminationGracePeriodSeconds == nil {
 		t.Fatalf("TerminationGracePeriodSeconds not set")
 	}
@@ -516,7 +525,7 @@ func TestTerminationGracePeriodSeconds(t *testing.T) {
 // actors' drain window.
 func TestRolloutStrategy(t *testing.T) {
 	wp := testWorkerPoolApplyConfig(nil)
-	spec := buildDeploymentApplyConfig(wp, workerOTelSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).Spec
+	spec := buildDeploymentApplyConfig(wp, workerOTelSettings{}, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).Spec
 	if spec.Strategy == nil || spec.Strategy.RollingUpdate == nil {
 		t.Fatalf("Strategy.RollingUpdate not set")
 	}
@@ -551,7 +560,7 @@ func TestBuildDeploymentApplyConfigOTelEndpoint(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{Endpoint: tt.endpoint}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).
+			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{Endpoint: tt.endpoint}, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).
 				Spec.Template.Spec.Containers[0]
 			env := envByName(c.Env)
 
@@ -585,6 +594,89 @@ func TestBuildDeploymentApplyConfigOTelEndpoint(t *testing.T) {
 				if env[ref].index > raIdx {
 					t.Errorf("%s (index %d) must precede OTEL_RESOURCE_ATTRIBUTES (index %d)", ref, env[ref].index, raIdx)
 				}
+			}
+		})
+	}
+}
+
+// TestBuildDeploymentApplyConfigWorkerPprof asserts worker pprof env vars and
+// port 6060 are added only when enabled, and contention rates only when positive.
+func TestBuildDeploymentApplyConfigWorkerPprof(t *testing.T) {
+	pprofEnvKeys := []string{
+		"ATE_PPROF_LISTEN_ADDR",
+		"GRPC_GO_SERVER_GOROUTINE_LABELS",
+		"ATE_PPROF_MUTEX_FRACTION",
+		"ATE_PPROF_BLOCK_RATE",
+	}
+	tests := []struct {
+		name     string
+		pprof    WorkerPprofSettings
+		wantEnv  map[string]string
+		wantPort bool
+	}{
+		{
+			name:  "off leaves worker template unchanged",
+			pprof: WorkerPprofSettings{Enabled: false, MutexFraction: 10, BlockRate: 1000000},
+		},
+		{
+			name:  "on without positive rates",
+			pprof: WorkerPprofSettings{Enabled: true, MutexFraction: 0, BlockRate: -1},
+			wantEnv: map[string]string{
+				"ATE_PPROF_LISTEN_ADDR":           ":6060",
+				"GRPC_GO_SERVER_GOROUTINE_LABELS": "grpc.method=true",
+			},
+			wantPort: true,
+		},
+		{
+			name:  "on with positive rates",
+			pprof: WorkerPprofSettings{Enabled: true, MutexFraction: 10, BlockRate: 1000000},
+			wantEnv: map[string]string{
+				"ATE_PPROF_LISTEN_ADDR":           ":6060",
+				"GRPC_GO_SERVER_GOROUTINE_LABELS": "grpc.method=true",
+				"ATE_PPROF_MUTEX_FRACTION":        "10",
+				"ATE_PPROF_BLOCK_RATE":            "1000000",
+			},
+			wantPort: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{}, tt.pprof, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil)
+			c := d.Spec.Template.Spec.Containers[0]
+			env := envByName(c.Env)
+			for _, k := range pprofEnvKeys {
+				got, ok := env[k]
+				want, wantSet := tt.wantEnv[k]
+				if ok != wantSet || (ok && got.value != want) {
+					t.Errorf("%s = %q (present %v), want %q (present %v)", k, got.value, ok, want, wantSet)
+				}
+			}
+
+			if !tt.wantPort {
+				if diff := cmp.Diff(expectedDeploymentApplyConfig(nil), d); diff != "" {
+					t.Errorf("disabled worker pprof changed deployment (-want +got):\n%s", diff)
+				}
+				return
+			}
+
+			var portNames []string
+			var pprofPorts []corev1ac.ContainerPortApplyConfiguration
+			for _, p := range c.Ports {
+				if p.Name != nil {
+					portNames = append(portNames, *p.Name)
+					if *p.Name == "pprof" {
+						pprofPorts = append(pprofPorts, p)
+					}
+				}
+			}
+			wantPorts := []string{"https", "connect", "readyz", "pprof"}
+			if diff := cmp.Diff(wantPorts, portNames); diff != "" {
+				t.Errorf("container port names mismatch (-want +got):\n%s", diff)
+			}
+			if len(pprofPorts) != 1 || pprofPorts[0].ContainerPort == nil || *pprofPorts[0].ContainerPort != 6060 ||
+				pprofPorts[0].Protocol == nil || *pprofPorts[0].Protocol != corev1.ProtocolTCP {
+				t.Errorf("pprof port = %+v, want 6060/TCP", pprofPorts)
 			}
 		})
 	}
@@ -632,7 +724,7 @@ func TestBuildDeploymentApplyConfigMetricExportTuning(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), tt.otel, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).
+			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), tt.otel, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).
 				Spec.Template.Spec.Containers[0]
 			env := envByName(c.Env)
 			for _, k := range []string{"OTEL_METRIC_EXPORT_INTERVAL", "OTEL_METRIC_EXPORT_TIMEOUT"} {
@@ -689,7 +781,7 @@ func TestBuildDeploymentApplyConfigTracesSamplerPropagation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), tt.otel, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).
+			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), tt.otel, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).
 				Spec.Template.Spec.Containers[0]
 			env := envByName(c.Env)
 			for _, k := range []string{"OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG"} {
@@ -724,7 +816,7 @@ func TestBuildDeploymentApplyConfigTracesExporterPropagation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), tt.otel, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).
+			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), tt.otel, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).
 				Spec.Template.Spec.Containers[0]
 			got, ok := envByName(c.Env)["OTEL_TRACES_EXPORTER"]
 			if ok != tt.wantSet || got.value != tt.want {
@@ -751,7 +843,7 @@ func TestBuildDeploymentApplyConfigMetricsExporterPropagation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), tt.otel, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).
+			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), tt.otel, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).
 				Spec.Template.Spec.Containers[0]
 			got, ok := envByName(c.Env)["OTEL_METRICS_EXPORTER"]
 			if ok != tt.wantSet || got.value != tt.want {
@@ -808,10 +900,10 @@ func envByName(env []corev1ac.EnvVarApplyConfiguration) map[string]envInfo {
 	return m
 }
 
-func testWorkerPoolApplyConfig(tmpl *atev1alpha1.WorkerPoolPodTemplate) *atev1alpha1.WorkerPool {
-	return &atev1alpha1.WorkerPool{
+func testWorkerPoolApplyConfig(tmpl *atev1.WorkerPoolPodTemplate) *atev1.WorkerPool {
+	return &atev1.WorkerPool{
 		ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default", UID: "uid"},
-		Spec: atev1alpha1.WorkerPoolSpec{
+		Spec: atev1.WorkerPoolSpec{
 			Replicas:    2,
 			WorkerImage: "worker:v1",
 			Template:    tmpl,
@@ -874,6 +966,7 @@ func expectedDeploymentApplyConfig(mutatePodSpec func(*corev1ac.PodSpecApplyConf
 			WithImage(wp.Spec.WorkerImage).
 			WithArgs(
 				"--pod-uid=$(POD_UID)",
+				"--pod-ips=$(POD_IPS)",
 				"--atunnel-listen-address=:443",
 				"--atunnel-connect-listen-address=:8443",
 				"--atunnel-credential-bundle="+atunnelIdentityMountPath+"/credential-bundle.pem",
@@ -904,6 +997,7 @@ func expectedDeploymentApplyConfig(mutatePodSpec func(*corev1ac.PodSpecApplyConf
 				WithRunAsUser(0).
 				WithRunAsGroup(0).
 				WithPrivileged(false).
+				WithAllowPrivilegeEscalation(false).
 				WithCapabilities(corev1ac.Capabilities().
 					WithDrop("ALL").
 					WithAdd(workerGvisorCapabilities...)).
@@ -938,6 +1032,11 @@ func expectedDeploymentApplyConfig(mutatePodSpec func(*corev1ac.PodSpecApplyConf
 						WithFieldRef(corev1ac.ObjectFieldSelector().
 							WithFieldPath("spec.nodeName"))),
 				corev1ac.EnvVar().
+					WithName("POD_IPS").
+					WithValueFrom(corev1ac.EnvVarSource().
+						WithFieldRef(corev1ac.ObjectFieldSelector().
+							WithFieldPath("status.podIPs"))),
+				corev1ac.EnvVar().
 					WithName("OTEL_RESOURCE_ATTRIBUTES").
 					WithValue(workerOTelResourceAttributes),
 			).
@@ -963,10 +1062,11 @@ func expectedDeploymentApplyConfig(mutatePodSpec func(*corev1ac.PodSpecApplyConf
 
 	podSpecAC.NodeSelector = map[string]string{}
 	podSpecAC.Tolerations = []corev1ac.TolerationApplyConfiguration{
-		sandboxClassTolerationAC(atev1alpha1.SandboxClassGvisor),
+		sandboxClassTolerationAC(atev1.SandboxClassGvisor),
 	}
 	podSpecAC.WithPriorityClassName("")
 	podSpecAC.WithServiceAccountName("ateworker")
+	podSpecAC.WithAutomountServiceAccountToken(false)
 	podSpecAC.WithAffinity(corev1ac.Affinity())
 	podSpecAC.WithTerminationGracePeriodSeconds(workerTerminationGracePeriodSeconds)
 	if mutatePodSpec != nil {
@@ -976,7 +1076,7 @@ func expectedDeploymentApplyConfig(mutatePodSpec func(*corev1ac.PodSpecApplyConf
 	return appsv1ac.Deployment(wp.Name, wp.Namespace).
 		WithLabels(map[string]string{"ate.dev/worker-pool": wp.Name}).
 		WithOwnerReferences(metav1ac.OwnerReference().
-			WithAPIVersion(atev1alpha1.GroupVersion.String()).
+			WithAPIVersion(atev1.GroupVersion.String()).
 			WithKind("WorkerPool").
 			WithName(wp.Name).
 			WithUID(wp.UID).
@@ -1006,7 +1106,7 @@ func expectedDeploymentApplyConfig(mutatePodSpec func(*corev1ac.PodSpecApplyConf
 func TestBuildDeploymentAtunnelIdentitiesRelocatedNamespace(t *testing.T) {
 	const relocated = "substrate-test"
 
-	c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{}, relocated, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).
+	c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{}, WorkerPprofSettings{}, relocated, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).
 		Spec.Template.Spec.Containers[0]
 
 	want := map[string]string{
@@ -1041,7 +1141,7 @@ func TestBuildDeploymentAtunnelIdentitiesPrefixedServiceAccounts(t *testing.T) {
 		router    = "kagent-atenet-router"
 	)
 
-	c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{}, namespace, atelet, router, egresspolicy.DNSEgressPolicyEnforceInAtunnel).
+	c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{}, WorkerPprofSettings{}, namespace, atelet, router, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).
 		Spec.Template.Spec.Containers[0]
 
 	want := map[string]string{
@@ -1066,8 +1166,8 @@ func TestBuildDeploymentAtunnelIdentitiesPrefixedServiceAccounts(t *testing.T) {
 // --atunnel-broker-identity existed, which exits on the unrecognized flag, so
 // passing it would crashloop that pool's workers.
 func TestBuildDeploymentOmitsBrokerIdentityForCanonicalInstall(t *testing.T) {
-	c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{},
-		installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).
+	c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{}, WorkerPprofSettings{},
+		installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).
 		Spec.Template.Spec.Containers[0]
 
 	for _, arg := range c.Args {
@@ -1093,7 +1193,7 @@ func TestBuildDeploymentOmitsBrokerIdentityForCanonicalInstall(t *testing.T) {
 // pool from the label the controller puts on the pod, so the usage records
 // name the pool the pod belongs to.
 func TestBuildDeploymentApplyConfigWorkerPoolEnv(t *testing.T) {
-	d := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel)
+	d := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{}, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil)
 	c := d.Spec.Template.Spec.Containers[0]
 	var path string
 	for _, e := range c.Env {
@@ -1124,7 +1224,7 @@ func TestBuildDeploymentApplyConfigLogsExporter(t *testing.T) {
 		{"set without endpoint", workerOTelSettings{LogsExporter: "otlp"}, "otlp"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), tt.otel, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).
+			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), tt.otel, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, nil).
 				Spec.Template.Spec.Containers[0]
 			got, ok := envByName(c.Env)["OTEL_LOGS_EXPORTER"]
 			if ok != (tt.want != "") || (ok && got.value != tt.want) {
@@ -1136,6 +1236,22 @@ func TestBuildDeploymentApplyConfigLogsExporter(t *testing.T) {
 
 // worker gets preview features when the controller has them.
 func TestBuildDeploymentPreview(t *testing.T) {
+	check := func(t *testing.T, gates, want []string) {
+		t.Helper()
+		c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{}, WorkerPprofSettings{},
+			installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, gates).
+			Spec.Template.Spec.Containers[0]
+		var got []string
+		for _, arg := range c.Args {
+			if strings.HasPrefix(arg, "--preview") {
+				got = append(got, arg)
+			}
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("--preview args mismatch (-want +got):\n%s", diff)
+		}
+	}
+
 	for _, tc := range []struct {
 		name  string
 		gates []string
@@ -1146,19 +1262,110 @@ func TestBuildDeploymentPreview(t *testing.T) {
 		{name: "ALL", gates: []string{"ALL"}, want: []string{"--preview=Fake,Phony"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			preview.InitForTestFake(t, []preview.Gate{"Fake", "Phony"}, tc.gates...)
-			c := buildDeploymentApplyConfig(testWorkerPoolApplyConfig(nil), workerOTelSettings{},
-				installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel).
-				Spec.Template.Spec.Containers[0]
-			var got []string
-			for _, arg := range c.Args {
-				if strings.HasPrefix(arg, "--preview") {
-					got = append(got, arg)
-				}
+			gates := preview.NewForTestFake(t, []preview.Gate{"Fake", "Phony"}, tc.gates...)
+			check(t, gates.Enabled(), tc.want)
+		})
+	}
+
+	t.Run("unsorted", func(t *testing.T) {
+		in := []string{"Phony", "Fake"}
+		check(t, in, []string{"--preview=Fake,Phony"})
+		if diff := cmp.Diff([]string{"Phony", "Fake"}, in); diff != "" {
+			t.Errorf("input slice mutated (-want +got):\n%s", diff)
+		}
+	})
+}
+
+// TestWorkerPodTemplateGolden pins the rendered worker pod template, so a change
+// to it shows up in review. A template change rolls WorkerPools on upgrade and
+// rollback; see docs/reference/version-skew-policy.md and the upgrade-note label
+// in docs/dev/release-notes.md.
+func TestWorkerPodTemplateGolden(t *testing.T) {
+	// What manifests/ate-install/ate-otel-config.yaml sets for a GKE install.
+	installedOTel := workerOTelSettings{
+		Endpoint: "http://opentelemetry-collector.gke-managed-otel.svc.cluster.local:4317",
+	}
+	populatedTemplate := &atev1.WorkerPoolPodTemplate{
+		Labels:             map[string]atev1.WorkerPoolLabelValue{"team": "agents"},
+		Annotations:        map[string]string{"example.com/owner": "agents"},
+		NodeSelector:       map[string]string{"workload": "substrate"},
+		PriorityClassName:  "interactive-workerpool",
+		ServiceAccountName: ptr.To("substrate-worker"),
+		Tolerations: []corev1.Toleration{{
+			Key:      "dedicated",
+			Operator: corev1.TolerationOpEqual,
+			Value:    "workerpool",
+			Effect:   corev1.TaintEffectNoSchedule,
+		}},
+		NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+					MatchExpressions: []corev1.NodeSelectorRequirement{{
+						Key:      "pool",
+						Operator: corev1.NodeSelectorOpIn,
+						Values:   []string{"agents"},
+					}},
+				}},
+			},
+		},
+		Resources: &corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("500m"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+			},
+			Limits: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("1"),
+				corev1.ResourceMemory: resource.MustParse("2Gi"),
+			},
+		},
+	}
+
+	tests := []struct {
+		name         string
+		sandboxClass atev1.SandboxClass
+		template     *atev1.WorkerPoolPodTemplate
+		otel         workerOTelSettings
+		goldenFile   string
+	}{
+		{
+			name:         "gvisor",
+			sandboxClass: atev1.SandboxClassGvisor,
+			goldenFile:   "worker_pod_template_gvisor.golden.json",
+		},
+		{
+			name:         "microvm",
+			sandboxClass: atev1.SandboxClassMicroVM,
+			goldenFile:   "worker_pod_template_microvm.golden.json",
+		},
+		{
+			name:         "gvisor with install OTel and template",
+			sandboxClass: atev1.SandboxClassGvisor,
+			template:     populatedTemplate,
+			otel:         installedOTel,
+			goldenFile:   "worker_pod_template_gvisor_populated.golden.json",
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			workerPool := testWorkerPoolApplyConfig(testCase.template)
+			workerPool.Spec.SandboxClasses = []atev1.WorkerPoolSandboxClass{{Name: testCase.sandboxClass}}
+			deploymentConfig := buildDeploymentApplyConfig(
+				workerPool,
+				testCase.otel,
+				WorkerPprofSettings{},
+				installdefaults.SystemNamespace,
+				installdefaults.AteletServiceAccount,
+				installdefaults.RouterServiceAccount,
+				egresspolicy.DNSEgressPolicyEnforceInAtunnel,
+				nil,
+			)
+
+			renderedTemplate, err := json.MarshalIndent(deploymentConfig.Spec.Template, "", "  ")
+			if err != nil {
+				t.Fatalf("marshal rendered worker pod template: %v", err)
 			}
-			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("--preview args mismatch (-want +got):\n%s", diff)
-			}
+			testgolden.Check(t, testCase.goldenFile, append(renderedTemplate, '\n'))
 		})
 	}
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Copyright 2026 Google LLC
+# Copyright 2026 The Agent Substrate Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -75,13 +75,11 @@ check_project() {
     }
     echo "  Activating ${venv}..."
     source "${venv}/bin/activate"
-    if ! command -v pip-licenses >/dev/null 2>&1; then
-      echo "  Installing pip-licenses into ${venv}..."
-      pip install --quiet pip-licenses || {
-        echo "ERROR: failed to install pip-licenses into ${venv}" >&2
-        exit 1
-      }
-    fi
+    echo "  Installing pip-licenses into ${venv}..."
+    venv_sync_requirements "${venv}" hack/python-tools/pip-licenses/requirements.txt || {
+      echo "ERROR: failed to install pip-licenses into ${venv}" >&2
+      exit 1
+    }
     echo "  Checking licenses in ${venv}..."
     pip-licenses --fail-on="${DISALLOWED}"
   )

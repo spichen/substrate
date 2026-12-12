@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.ate.dev/substrate/cmd/atelet/internal/actordirs"
 	"go.ate.dev/substrate/cmd/atelet/internal/ateletpath"
 	"go.ate.dev/substrate/cmd/atelet/internal/filecache"
@@ -44,7 +45,6 @@ import (
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/internal/volume"
-	"go.ate.dev/substrate/pkg/api/v1alpha1"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -74,7 +74,8 @@ func useTempNodeDirs(t *testing.T) {
 // the request, never derived from the actor UID.
 type fakeWorker struct {
 	ateworkerpb.UnimplementedWorkerServer
-	// mu guards the record maps: concurrent RPCs record at the same time.
+	// mu guards the record maps and stoppedByResp: concurrent RPCs record at
+	// the same time.
 	mu sync.Mutex
 	// snapshotFiles are written at checkpoint and reported back to atelet as
 	// the exact set the snapshot consists of.
@@ -82,14 +83,25 @@ type fakeWorker struct {
 	// restored holds the file contents staged into the restore dir by the
 	// most recent RestoreWorkload.
 	restored map[string]string
+	// runErr, if set, fails every RunWorkload after it recorded the request.
+	runErr error
 	// restoreErr, if set, fails every RestoreWorkload after it recorded the
 	// request, as a worker that could not start the sandbox would.
 	restoreErr error
+	// checkpointErr, if set, fails every CheckpointWorkload after it recorded
+	// the request, before it writes any snapshot file.
+	checkpointErr error
+	// checkpointCapabilities, if set, is returned on CheckpointWorkloadResponse.
+	checkpointCapabilities *ateworkerpb.SnapshotCapabilities
 	// actorDirs records the ActorDirs each RPC arrived with, by RPC name.
 	actorDirs map[string]*ateworkerpb.ActorDirs
 	// preserveRestoreDir records the PreserveRestoreDir flag from the most
 	// recent RestoreWorkload request.
 	preserveRestoreDir bool
+	// workerEpoch is the epoch RunWorkload and RestoreWorkload report.
+	workerEpoch int64
+	// activationUID is the most recent RunWorkload or RestoreWorkload identity.
+	activationUID string
 	// fidelities records the fidelity each checkpoint or restore arrived
 	// with, by RPC name.
 	fidelities map[string]ateworkerpb.SnapshotFidelity
@@ -102,8 +114,32 @@ type fakeWorker struct {
 	// onRestore, if non-nil, runs inside RestoreWorkload after it recorded
 	// the request, before it fails with restoreErr or succeeds.
 	onRestore func()
+	// stopsWorkload, if set, makes a checkpoint stop the workload, as a real
+	// worker's does. Until a Run or Restore starts it again, CheckpointWorkload
+	// answers with the stopping checkpoint's response while the checkpoint dir
+	// still holds its files, and fails otherwise.
+	stopsWorkload bool
+	// stoppedByResp is the response of the checkpoint that stopped the
+	// workload, nil while the workload runs. Guarded by mu.
+	stoppedByResp *ateworkerpb.CheckpointWorkloadResponse
 	// terminations counts TerminateWorkload calls.
 	terminations atomic.Int32
+}
+
+// setStoppedBy records the response of the checkpoint that stopped the
+// workload, or nil once the workload runs again.
+func (f *fakeWorker) setStoppedBy(resp *ateworkerpb.CheckpointWorkloadResponse) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stoppedByResp = resp
+}
+
+// stoppedBy returns the response of the checkpoint that stopped the
+// workload, or nil while the workload runs.
+func (f *fakeWorker) stoppedBy() *ateworkerpb.CheckpointWorkloadResponse {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stoppedByResp
 }
 
 func (f *fakeWorker) recordFidelity(rpc string, fidelity ateworkerpb.SnapshotFidelity) {
@@ -126,13 +162,31 @@ func (f *fakeWorker) recordActorDirs(rpc string, actorDirs *ateworkerpb.ActorDir
 
 func (f *fakeWorker) RunWorkload(_ context.Context, req *ateworkerpb.RunWorkloadRequest) (*ateworkerpb.RunWorkloadResponse, error) {
 	f.recordActorDirs("RunWorkload", req.GetActorDirs())
-	return &ateworkerpb.RunWorkloadResponse{}, nil
+	if f.runErr != nil {
+		return nil, f.runErr
+	}
+	f.setStoppedBy(nil)
+	f.mu.Lock()
+	f.activationUID = req.GetActivationUid()
+	f.mu.Unlock()
+	return &ateworkerpb.RunWorkloadResponse{WorkerEpoch: f.workerEpoch}, nil
 }
 
-func (f *fakeWorker) CheckpointWorkload(_ context.Context, req *ateworkerpb.CheckpointWorkloadRequest) (*ateworkerpb.CheckpointWorkloadResponse, error) {
+func (f *fakeWorker) CheckpointWorkload(ctx context.Context, req *ateworkerpb.CheckpointWorkloadRequest) (*ateworkerpb.CheckpointWorkloadResponse, error) {
 	f.recordActorDirs("CheckpointWorkload", req.GetActorDirs())
 	f.recordFidelity("CheckpointWorkload", req.GetFidelity())
+	if f.checkpointErr != nil {
+		return nil, f.checkpointErr
+	}
 	dir := req.GetActorDirs().GetCheckpointDir()
+	if resp := f.stoppedBy(); resp != nil {
+		for _, name := range resp.GetSnapshotFiles() {
+			if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+				return nil, status.Errorf(codes.Internal, "no workload to checkpoint: %v", err)
+			}
+		}
+		return resp, nil
+	}
 	names := make([]string, 0, len(f.snapshotFiles))
 	for name, body := range f.snapshotFiles {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
@@ -143,10 +197,23 @@ func (f *fakeWorker) CheckpointWorkload(_ context.Context, req *ateworkerpb.Chec
 	if f.onCheckpoint != nil {
 		f.onCheckpoint()
 	}
-	return &ateworkerpb.CheckpointWorkloadResponse{SnapshotFiles: names}, nil
+	resp := &ateworkerpb.CheckpointWorkloadResponse{
+		SnapshotFiles: names,
+		Capabilities:  proto.CloneOf(f.checkpointCapabilities),
+	}
+	if f.stopsWorkload {
+		f.setStoppedBy(resp)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 func (f *fakeWorker) RestoreWorkload(_ context.Context, req *ateworkerpb.RestoreWorkloadRequest) (*ateworkerpb.RestoreWorkloadResponse, error) {
+	f.mu.Lock()
+	f.activationUID = req.GetActivationUid()
+	f.mu.Unlock()
 	f.recordActorDirs("RestoreWorkload", req.GetActorDirs())
 	f.recordFidelity("RestoreWorkload", req.GetFidelity())
 	f.preserveRestoreDir = req.GetPreserveRestoreDir()
@@ -156,6 +223,7 @@ func (f *fakeWorker) RestoreWorkload(_ context.Context, req *ateworkerpb.Restore
 	if f.restoreErr != nil {
 		return nil, f.restoreErr
 	}
+	f.setStoppedBy(nil)
 	dir := req.GetActorDirs().GetRestoreDir()
 	f.restored = map[string]string{}
 	for name := range f.snapshotFiles {
@@ -165,7 +233,7 @@ func (f *fakeWorker) RestoreWorkload(_ context.Context, req *ateworkerpb.Restore
 		}
 		f.restored[name] = string(body)
 	}
-	return &ateworkerpb.RestoreWorkloadResponse{}, nil
+	return &ateworkerpb.RestoreWorkloadResponse{WorkerEpoch: f.workerEpoch}, nil
 }
 
 func (f *fakeWorker) TerminateWorkload(_ context.Context, req *ateworkerpb.TerminateWorkloadRequest) (*ateworkerpb.TerminateWorkloadResponse, error) {
@@ -247,7 +315,10 @@ func runLocalSnapshotGC(t *testing.T, fidelity ateletpb.SnapshotFidelity, useDir
 		snapshotName2 = "pause-snap-2"
 	)
 
-	worker := &fakeWorker{snapshotFiles: map[string]string{"checkpoint.img": "guest-memory"}}
+	const workerEpoch = 7
+	const activationUID = "9947dd8d-f20a-4708-9fd0-1a00f1903519"
+	const restoreUID = "387adf79-f4de-4bb6-b4cf-c19df3566b3c"
+	worker := &fakeWorker{snapshotFiles: map[string]string{"checkpoint.img": "guest-memory"}, workerEpoch: workerEpoch}
 	serveFakeWorker(t, worker)
 
 	host := imageVolumeTestRegistry(t)
@@ -262,6 +333,7 @@ func runLocalSnapshotGC(t *testing.T, fidelity ateletpb.SnapshotFidelity, useDir
 		anonGCSClient:     fakeObjectStorage{data: release.tarball},
 		systemInfoVolumes: newSystemInfoVolumeRefresher(nil, nil),
 		snapshots:         snapshottracker.New(t.Context(), nil, clock.RealClock{}),
+		checkpointTimeout: defaultCheckpointTimeout,
 	}
 	sandboxRec := testSandboxRecord(release)
 	spec := &ateletpb.WorkloadSpec{
@@ -269,7 +341,8 @@ func runLocalSnapshotGC(t *testing.T, fidelity ateletpb.SnapshotFidelity, useDir
 	}
 
 	advertiseRuntime(t, s, sandboxRec)
-	if _, err := s.Run(ctx, &ateletpb.RunRequest{
+	runResp, err := s.Run(ctx, &ateletpb.RunRequest{
+		ActivationUid:         activationUID,
 		Atespace:              atespace,
 		ActorName:             actorName,
 		ActorUid:              actorUID,
@@ -278,8 +351,20 @@ func runLocalSnapshotGC(t *testing.T, fidelity ateletpb.SnapshotFidelity, useDir
 		WorkerPodUid:          workerPodUID,
 		SandboxRuntime:        runtimeFor(t, sandboxRec),
 		Spec:                  spec,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("Run: %v", err)
+	}
+	// The control plane stamps the Actor with the epoch of the worker process
+	// that started it.
+	if got := runResp.GetWorkerEpoch(); got != workerEpoch {
+		t.Errorf("Run worker_epoch = %d, want %d", got, workerEpoch)
+	}
+	worker.mu.Lock()
+	runUID := worker.activationUID
+	worker.mu.Unlock()
+	if runUID != activationUID {
+		t.Errorf("RunWorkload activation_uid = %q, want %q", runUID, activationUID)
 	}
 
 	// Async suspend: a deferred checkpoint, which leaves the snapshot on this node.
@@ -316,7 +401,8 @@ func runLocalSnapshotGC(t *testing.T, fidelity ateletpb.SnapshotFidelity, useDir
 
 	// Resume: atelet must restore from that local snapshot, not from
 	// Snapshot.Object.
-	if _, err := s.Restore(ctx, &ateletpb.RestoreRequest{
+	restoreResp, err := s.Restore(ctx, &ateletpb.RestoreRequest{
+		ActivationUid:         restoreUID,
 		Atespace:              atespace,
 		ActorName:             actorName,
 		ActorUid:              actorUID,
@@ -326,8 +412,18 @@ func runLocalSnapshotGC(t *testing.T, fidelity ateletpb.SnapshotFidelity, useDir
 		SandboxRuntime:        runtimeFor(t, sandboxRec),
 		Spec:                  spec,
 		Snapshot:              lifecycleSnapshot(actorUID, snapshotName, 1, fidelity),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("Restore: %v", err)
+	}
+	if got := restoreResp.GetWorkerEpoch(); got != workerEpoch {
+		t.Errorf("Restore worker_epoch = %d, want %d", got, workerEpoch)
+	}
+	worker.mu.Lock()
+	restoredUID := worker.activationUID
+	worker.mu.Unlock()
+	if restoredUID != restoreUID {
+		t.Errorf("RestoreWorkload activation_uid = %q, want %q", restoredUID, restoreUID)
 	}
 	if got := worker.restored["checkpoint.img"]; got != "guest-memory" {
 		t.Fatalf("restore staged %q for worker, want the pause snapshot's %q", got, "guest-memory")
@@ -445,6 +541,7 @@ func TestRestoreUsesRequestSandboxRuntime(t *testing.T) {
 		anonGCSClient:     fakeObjectStorage{data: checkpointRelease.tarball},
 		systemInfoVolumes: newSystemInfoVolumeRefresher(nil, nil),
 		snapshots:         snapshottracker.New(t.Context(), nil, clock.RealClock{}),
+		checkpointTimeout: defaultCheckpointTimeout,
 	}
 	checkpointRec, restoreRec := testSandboxRecord(checkpointRelease), testSandboxRecord(restoreRelease)
 	spec := &ateletpb.WorkloadSpec{
@@ -507,13 +604,17 @@ func TestRestoreUsesRequestSandboxRuntime(t *testing.T) {
 
 	// Restore writes the sandbox record before calling RestoreWorkload, so a
 	// Restore that fails or times out after reaching the worker still leaves
-	// the record for a subsequent Terminate to tear the sandbox down.
+	// the record, and the assets it names, for the worker's own cleanup and a
+	// subsequent Terminate to tear the sandbox down.
 	if err := os.Remove(ateletpath.ActorSandboxAssetsFile(actorUID)); err != nil {
 		t.Fatalf("removing sandbox record: %v", err)
 	}
 	worker.restoreErr = status.Error(codes.DeadlineExceeded, "restore timed out")
 	if _, err := s.Restore(ctx, restoreReq); err == nil {
 		t.Fatal("Restore succeeded when RestoreWorkload failed")
+	}
+	if _, err := os.Stat(stagedRunsc(actorUID)); err != nil {
+		t.Errorf("runsc after failed RestoreWorkload: %v, want it kept", err)
 	}
 	got, err := readSandboxRecord(actorUID)
 	if err != nil {
@@ -749,6 +850,42 @@ func TestRunFailureAfterRegistrationRemovesOwnRegistration(t *testing.T) {
 	}
 	if got := refresher.actors[actorUID]; got != nil {
 		t.Fatalf("failed Run left its registration live: %p", got)
+	}
+}
+
+// A Run whose RunWorkload fails, here as a canceled caller, keeps the staged
+// runsc: the worker may still be deleting the containers it started with it.
+func TestRunFailureAtWorkerKeepsSandboxAssets(t *testing.T) {
+	useTempNodeDirs(t)
+	const actorUID = "0f6c2b0e-1b7e-4b3f-9a6a-1d2c3e4f5a64"
+	worker := &fakeWorker{runErr: status.Error(codes.Canceled, "context canceled")}
+	serveFakeWorker(t, worker)
+	host := imageVolumeTestRegistry(t)
+	pinnedImage := pushTestImage(t, host+"/actor:v1", singleFileLayer(t, "bin/app", "app"))
+	release := newGVisorTestRelease(t)
+	s := &Atelet{
+		workerDialer:      newWorkerDialer(1),
+		imageCache:        newImageVolumeStore(t),
+		sandboxAssetCache: newTestAssetCache(t),
+		anonGCSClient:     fakeObjectStorage{data: release.tarball},
+		systemInfoVolumes: newSystemInfoVolumeRefresher(nil, nil),
+		snapshots:         snapshottracker.New(t.Context(), nil, clock.RealClock{}),
+	}
+	rec := testSandboxRecord(release)
+	advertiseRuntime(t, s, rec)
+	_, err := s.Run(t.Context(), &ateletpb.RunRequest{
+		Atespace:       "team-a",
+		ActorName:      "actor-run",
+		ActorUid:       actorUID,
+		WorkerPodUid:   "5f1c0d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f",
+		SandboxRuntime: runtimeFor(t, rec),
+		Spec:           &ateletpb.WorkloadSpec{Containers: []*ateletpb.Container{{Name: "app", Image: pinnedImage, Command: []string{"/bin/app"}}}},
+	})
+	if status.Code(err) != codes.Canceled {
+		t.Fatalf("Run = %v, want the worker's Canceled", err)
+	}
+	if _, err := os.Stat(stagedRunsc(actorUID)); err != nil {
+		t.Errorf("runsc after failed RunWorkload: %v, want it kept", err)
 	}
 }
 
@@ -1461,9 +1598,10 @@ func (a *pluginActor) snapshot(name string, generation int32) *ateletpb.Snapshot
 	return lifecycleSnapshot(pluginActorUID, name, generation, ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY)
 }
 
-func (a *pluginActor) checkpoint(t *testing.T, snap *ateletpb.Snapshot, mode ateletpb.UploadMode) (*ateletpb.CheckpointResponse, error) {
-	t.Helper()
-	return a.s.Checkpoint(t.Context(), &ateletpb.CheckpointRequest{
+// checkpointRequest is the CheckpointRequest the control plane sends to take
+// snap under mode.
+func (a *pluginActor) checkpointRequest(snap *ateletpb.Snapshot, mode ateletpb.UploadMode) *ateletpb.CheckpointRequest {
+	return &ateletpb.CheckpointRequest{
 		Atespace:              "ate-demo",
 		ActorName:             "counter",
 		ActorUid:              pluginActorUID,
@@ -1473,7 +1611,12 @@ func (a *pluginActor) checkpoint(t *testing.T, snap *ateletpb.Snapshot, mode ate
 		Spec:                  a.spec,
 		Snapshot:              snap,
 		UploadConfig:          &ateletpb.UploadConfig{Mode: mode},
-	})
+	}
+}
+
+func (a *pluginActor) checkpoint(t *testing.T, snap *ateletpb.Snapshot, mode ateletpb.UploadMode) (*ateletpb.CheckpointResponse, error) {
+	t.Helper()
+	return a.s.Checkpoint(t.Context(), a.checkpointRequest(snap, mode))
 }
 
 // restoreLocal resumes the actor from its local snapshot named name, taken at
@@ -1557,6 +1700,8 @@ func TestImmediateCheckpointWithoutLocalCopy(t *testing.T) {
 	a := runPluginActor(t)
 	var workerCheckpoints atomic.Int32
 	a.worker.onCheckpoint = func() { workerCheckpoints.Add(1) }
+	wantCaps := []string{"cap-a-v1", "cap-b-v2"}
+	a.worker.checkpointCapabilities = &ateworkerpb.SnapshotCapabilities{Required: wantCaps}
 	snap := a.snapshot("suspend-snap-1", 1)
 	// A file where the local checkpoint directory belongs fails the move.
 	if err := os.WriteFile(ateletpath.LocalCheckpointsDir(pluginActorUID), nil, 0o600); err != nil {
@@ -1576,6 +1721,9 @@ func TestImmediateCheckpointWithoutLocalCopy(t *testing.T) {
 	}
 	if got := st.GetLatestDurable(); !proto.Equal(got.GetSnapshot(), snap) || got.GetDurableCompleteTime() == nil {
 		t.Errorf("latest_durable = %v, want %v with its upload time", got, snap)
+	}
+	if got := st.GetLatestDurable().GetCapabilities().GetRequired(); !slices.Equal(got, wantCaps) {
+		t.Errorf("latest_durable capabilities = %v, want %v", got, wantCaps)
 	}
 	if got := a.s.snapshots.State(pluginActorUID); !proto.Equal(got, st) {
 		t.Errorf("tracked state = %v, want %v, as Checkpoint returned", got, st)
@@ -1690,25 +1838,28 @@ func TestRetriedCheckpointAnswersFromCommittedSnapshot(t *testing.T) {
 		deferred  = ateletpb.UploadMode_UPLOAD_MODE_DEFERRED
 		immediate = ateletpb.UploadMode_UPLOAD_MODE_IMMEDIATE
 	)
+	wantCaps := []string{"cap-a-v1", "cap-b-v2"}
 	for _, tc := range []struct {
-		name         string
-		first, retry ateletpb.UploadMode
-		detachFirst  bool
-		wantLocal    bool
-		wantDurable  bool
+		name                   string
+		first, retry           ateletpb.UploadMode
+		checkpointCapabilities *ateworkerpb.SnapshotCapabilities
+		detachFirst            bool
+		wantLocal              bool
+		wantDurable            bool
 	}{
-		{name: "deferred", first: deferred, retry: deferred, wantLocal: true},
-		{name: "immediate", first: immediate, retry: immediate, wantLocal: true, wantDurable: true},
-		{name: "deferred then immediate", first: deferred, retry: immediate, wantLocal: true, wantDurable: true},
-		{name: "immediate then deferred", first: immediate, retry: deferred, wantLocal: true, wantDurable: true},
-		{name: "deferred after detach", first: deferred, retry: deferred, detachFirst: true, wantDurable: true},
-		{name: "immediate after detach", first: deferred, retry: immediate, detachFirst: true, wantDurable: true},
+		{name: "deferred", first: deferred, retry: deferred, checkpointCapabilities: &ateworkerpb.SnapshotCapabilities{Required: wantCaps}, wantLocal: true},
+		{name: "immediate", first: immediate, retry: immediate, checkpointCapabilities: &ateworkerpb.SnapshotCapabilities{}, wantLocal: true, wantDurable: true},
+		{name: "deferred then immediate", first: deferred, retry: immediate, checkpointCapabilities: &ateworkerpb.SnapshotCapabilities{Required: wantCaps}, wantLocal: true, wantDurable: true},
+		{name: "immediate then deferred", first: immediate, retry: deferred, checkpointCapabilities: &ateworkerpb.SnapshotCapabilities{Required: wantCaps}, wantLocal: true, wantDurable: true},
+		{name: "deferred after detach", first: deferred, retry: deferred, checkpointCapabilities: &ateworkerpb.SnapshotCapabilities{Required: wantCaps}, detachFirst: true, wantDurable: true},
+		{name: "immediate after detach", first: deferred, retry: immediate, checkpointCapabilities: &ateworkerpb.SnapshotCapabilities{Required: wantCaps}, detachFirst: true, wantDurable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := runPluginActor(t)
 			a.s.snapshots = snapshottracker.New(t.Context(), &trackerStore{s: a.s}, clock.RealClock{})
 			var workerCheckpoints atomic.Int32
 			a.worker.onCheckpoint = func() { workerCheckpoints.Add(1) }
+			a.worker.checkpointCapabilities = tc.checkpointCapabilities
 			snap := a.snapshot("snap-1", 1)
 			if _, err := a.checkpoint(t, snap, tc.first); err != nil {
 				t.Fatalf("Checkpoint: %v", err)
@@ -1749,6 +1900,20 @@ func TestRetriedCheckpointAnswersFromCommittedSnapshot(t *testing.T) {
 			if got := st.GetLatestDurable().GetSnapshot(); proto.Equal(got, snap) != tc.wantDurable {
 				t.Errorf("latest_durable = %v, want durable = %v", got, tc.wantDurable)
 			}
+			var wantReportCaps *ateletpb.SnapshotCapabilities
+			if len(tc.checkpointCapabilities.GetRequired()) > 0 {
+				wantReportCaps = &ateletpb.SnapshotCapabilities{Required: tc.checkpointCapabilities.GetRequired()}
+			}
+			if tc.wantLocal {
+				if got := st.GetLatestLocal().GetCapabilities(); !proto.Equal(got, wantReportCaps) {
+					t.Errorf("latest_local capabilities = %v, want %v", got, wantReportCaps)
+				}
+			}
+			if tc.wantDurable {
+				if got := st.GetLatestDurable().GetCapabilities(); !proto.Equal(got, wantReportCaps) {
+					t.Errorf("latest_durable capabilities = %v, want %v", got, wantReportCaps)
+				}
+			}
 			if got := slices.Contains(a.store.keys(), manifestKey("snap-1")); got != tc.wantDurable {
 				t.Errorf("snapshot uploaded = %v, want %v", got, tc.wantDurable)
 			}
@@ -1762,6 +1927,62 @@ func TestRetriedCheckpointAnswersFromCommittedSnapshot(t *testing.T) {
 			if len(rm.ScopeMetrics) != 0 {
 				t.Error("the retry recorded a checkpoint duration, want none")
 			}
+		})
+	}
+}
+
+// TestRetriedCheckpointAfterUncommittedStaging retries a deferred Checkpoint
+// whose first attempt died after the worker stopped the workload and atelet
+// began staging the local snapshot, but before the snapshot committed. The
+// checkpoint dir still holds the worker's files, so the worker answers the
+// retry from them, and the retry commits the snapshot.
+func TestRetriedCheckpointAfterUncommittedStaging(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// notWritten names snapshot files the worker did not write. Staging
+		// stops at the first of them, as it would if atelet died there.
+		notWritten []string
+	}{
+		{name: "staging interrupted", notWritten: []string{"pages.img"}},
+		{name: "local snapshot published"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := runPluginActor(t)
+			a.worker.stopsWorkload = true
+			var captures atomic.Int32
+			a.worker.onCheckpoint = func() { captures.Add(1) }
+			snap := a.snapshot("snap-1", 1)
+			req := a.checkpointRequest(snap, ateletpb.UploadMode_UPLOAD_MODE_DEFERRED)
+
+			// The first attempt gets as far as staging the local snapshot.
+			wresp, err := a.worker.CheckpointWorkload(t.Context(), &ateworkerpb.CheckpointWorkloadRequest{
+				ActorDirs: ateletpath.ActorDirs(pluginActorUID),
+				Fidelity:  toWorkerFidelity(snap.GetFidelity()),
+			})
+			if err != nil {
+				t.Fatalf("CheckpointWorkload: %v", err)
+			}
+			rec, err := readSandboxRecord(pluginActorUID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec.SnapshotFiles = slices.Concat(wresp.GetSnapshotFiles(), tc.notWritten)
+			err = a.s.moveLocalCheckpoint(t.Context(), req, rec)
+			if wantErr := len(tc.notWritten) > 0; (err != nil) != wantErr {
+				t.Fatalf("moveLocalCheckpoint = %v, want error %t", err, wantErr)
+			}
+
+			resp, err := a.s.Checkpoint(t.Context(), req)
+			if err != nil {
+				t.Fatalf("retried Checkpoint: %v", err)
+			}
+			if got := resp.GetState().GetLatestLocal().GetSnapshot(); !proto.Equal(got, snap) {
+				t.Errorf("latest_local = %v, want %v", got, snap)
+			}
+			if n := captures.Load(); n != 1 {
+				t.Errorf("worker captured the workload %d times, want once", n)
+			}
+			a.restoreLocal(t, "snap-1", 1)
 		})
 	}
 }
@@ -1892,17 +2113,6 @@ func TestFailedCheckpointKeepsLocalSnapshot(t *testing.T) {
 			mode: ateletpb.UploadMode_UPLOAD_MODE_IMMEDIATE,
 			fail: func(t *testing.T, a *pluginActor) {
 				a.store.putErr = errors.New("object store unavailable")
-			},
-		},
-		{
-			name: "pause move fails",
-			snap: "pause-snap-2",
-			mode: ateletpb.UploadMode_UPLOAD_MODE_DEFERRED,
-			fail: func(t *testing.T, a *pluginActor) {
-				// A file where the new snapshot's directory belongs fails the move.
-				if err := os.WriteFile(ateletpath.LocalSnapshotDir(pluginActorUID, "pause-snap-2"), nil, 0o600); err != nil {
-					t.Fatal(err)
-				}
 			},
 		},
 		{
@@ -2204,6 +2414,71 @@ func TestFailedRestoreUnschedulesDetach(t *testing.T) {
 	}
 	if _, err := a.s.snapshots.Detach(t.Context(), pluginActorUID); apierror.Code(err) != codes.Aborted {
 		t.Errorf("Detach after the failed restore = %v, want Aborted", err)
+	}
+}
+
+// TestResetActorDirsFailureIsCanceled checks that Run and Restore report a
+// failed actordirs.ResetActorDirsKeepingVolumes as Canceled, which
+// ate-api-server retries instead of crashing the actor, and that the retry
+// succeeds once the reset can.
+func TestResetActorDirsFailureIsCanceled(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// prepare sets up the actor and returns the call to retry.
+		prepare func(t *testing.T, a *pluginActor) func() error
+	}{{
+		name: "Run",
+		prepare: func(t *testing.T, a *pluginActor) func() error {
+			return func() error {
+				_, err := a.s.Run(t.Context(), &ateletpb.RunRequest{
+					Atespace:              "ate-demo",
+					ActorName:             "counter",
+					ActorUid:              pluginActorUID,
+					ActorTemplateAtespace: "default",
+					ActorTemplateName:     "counter",
+					WorkerPodUid:          pluginWorkerPodUID,
+					SandboxRuntime:        runtimeFor(t, a.rec),
+					Spec:                  a.spec,
+				})
+				return err
+			}
+		},
+	}, {
+		name: "Restore",
+		prepare: func(t *testing.T, a *pluginActor) func() error {
+			req := a.restoreRequest(t, a.checkpointed(t, "pause-snap-1", 1))
+			return func() error {
+				_, err := a.s.Restore(t.Context(), req)
+				return err
+			}
+		},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := runPluginActor(t)
+			call := tc.prepare(t, a)
+
+			// Replace the actor's empty volumes dir with a file. The reset keeps
+			// the volumes dir instead of recreating it, so its MkdirAll of that
+			// path fails with ENOTDIR.
+			volumesDir := ateletpath.ExternalVolumeMountsDir(pluginActorUID)
+			if err := os.Remove(volumesDir); err != nil {
+				t.Fatalf("removing volumes dir: %v", err)
+			}
+			if err := os.WriteFile(volumesDir, nil, 0o600); err != nil {
+				t.Fatalf("writing file at volumes dir: %v", err)
+			}
+			if err := call(); status.Code(err) != codes.Canceled {
+				t.Fatalf("%s = %v (code %s), want %s", tc.name, err, status.Code(err), codes.Canceled)
+			}
+
+			// Without the file, the reset recreates the volumes dir.
+			if err := os.Remove(volumesDir); err != nil {
+				t.Fatalf("removing file at volumes dir: %v", err)
+			}
+			if err := call(); err != nil {
+				t.Errorf("%s retry: %v", tc.name, err)
+			}
+		})
 	}
 }
 
@@ -2607,7 +2882,7 @@ func advertiseRuntime(t *testing.T, s *Atelet, rec *sandboxAssetsRecord) {
 	}
 	hash := bundleHash(rec)
 	s.runtimes.register("test-worker-pod", advertisedClass{
-		class:  v1alpha1.SandboxClass(rec.SandboxClass),
+		class:  atev1.SandboxClass(rec.SandboxClass),
 		config: "test-config",
 		hashed: []hashedVersion{{versionPlan: versionPlan{name: "v1", isDefault: true, rec: rec}, hash: hash}},
 	})
@@ -3372,7 +3647,7 @@ func (a *pluginActor) withExternalVolumes(ids ...string) *fakeWorkerPlugin {
 			Name: "ext-" + id,
 			External: &ateletpb.ExternalVolumeSource{
 				StorageVolumeId: id,
-				VolumeType:      "mock-driver",
+				DriverName:      "mock-driver",
 			},
 		})
 	}
@@ -3642,4 +3917,173 @@ func TestRestoreLocalSnapshotFromEarlierBoot(t *testing.T) {
 			t.Errorf("Restore error = %v, want it to wrap %v", err, errUnusableLocalSnapshot)
 		}
 	})
+}
+
+// TestCheckpointFinishesWhenCallerCancels verifies that once Checkpoint has
+// acquired the actor's lock and begun the checkpoint, canceling the caller's
+// context mid-flight does not abort the worker checkpoint or snapshot commit,
+// a longer caller deadline is preserved past checkpointTimeout, and a retry
+// waits on the actor lock and answers from the committed snapshot.
+func TestCheckpointFinishesWhenCallerCancels(t *testing.T) {
+	for _, mode := range []ateletpb.UploadMode{
+		ateletpb.UploadMode_UPLOAD_MODE_DEFERRED,
+		ateletpb.UploadMode_UPLOAD_MODE_IMMEDIATE,
+	} {
+		t.Run(mode.String(), func(t *testing.T) {
+			a := runPluginActor(t)
+			a.s.checkpointTimeout = 10 * time.Millisecond
+			snap := a.snapshot("snap-1", 1)
+
+			var workerCheckpoints atomic.Int32
+			started := make(chan struct{})
+			release := make(chan struct{})
+			a.worker.onCheckpoint = func() {
+				if workerCheckpoints.Add(1) == 1 {
+					close(started)
+					<-release
+				}
+			}
+
+			// Give the caller a deadline longer than checkpointTimeout so the
+			// detached context keeps the caller's longer deadline.
+			callerCtx, cancelCaller := context.WithTimeout(t.Context(), time.Minute)
+			defer cancelCaller()
+
+			type cpResult struct {
+				resp *ateletpb.CheckpointResponse
+				err  error
+			}
+			resCh := make(chan cpResult, 1)
+			go func() {
+				resp, err := a.s.Checkpoint(callerCtx, &ateletpb.CheckpointRequest{
+					Atespace:              "ate-demo",
+					ActorName:             "counter",
+					ActorUid:              pluginActorUID,
+					ActorTemplateAtespace: "default",
+					ActorTemplateName:     "counter",
+					WorkerPodUid:          pluginWorkerPodUID,
+					Spec:                  a.spec,
+					Snapshot:              snap,
+					UploadConfig:          &ateletpb.UploadConfig{Mode: mode},
+				})
+				resCh <- cpResult{resp, err}
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for Checkpoint to reach worker")
+			}
+
+			cancelCaller()
+
+			retryCh := make(chan cpResult, 1)
+			go func() {
+				resp, err := a.checkpoint(t, snap, mode)
+				retryCh <- cpResult{resp, err}
+			}()
+			// Wait past checkpointTimeout while the retry is queued behind the
+			// first call's actor lock, verifying both that the retry blocks and
+			// that the caller's 1-minute deadline was not shortened to 10ms.
+			select {
+			case res := <-retryCh:
+				t.Fatalf("retried Checkpoint returned (%v, %v) while first Checkpoint was still in flight", res.resp, res.err)
+			case <-time.After(25 * time.Millisecond):
+			}
+
+			close(release)
+
+			for _, call := range []struct {
+				name string
+				ch   <-chan cpResult
+			}{
+				{name: "first", ch: resCh},
+				{name: "retry", ch: retryCh},
+			} {
+				res := <-call.ch
+				if res.err != nil {
+					t.Fatalf("%s Checkpoint: %v", call.name, res.err)
+				}
+				st := res.resp.GetState()
+				if got := st.GetLatestLocal().GetSnapshot(); !proto.Equal(got, snap) {
+					t.Errorf("%s latest_local = %v, want %v", call.name, got, snap)
+				}
+				if mode == ateletpb.UploadMode_UPLOAD_MODE_IMMEDIATE {
+					if got := st.GetLatestDurable().GetSnapshot(); !proto.Equal(got, snap) {
+						t.Errorf("%s latest_durable = %v, want %v", call.name, got, snap)
+					}
+				}
+			}
+			if n := workerCheckpoints.Load(); n != 1 {
+				t.Errorf("worker checkpointed the actor %d times, want once", n)
+			}
+		})
+	}
+
+	t.Run("bounded_by_checkpoint_timeout", func(t *testing.T) {
+		a := runPluginActor(t)
+		a.s.checkpointTimeout = 100 * time.Millisecond
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		a.worker.onCheckpoint = func() {
+			close(started)
+			<-release
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := a.checkpoint(t, a.snapshot("snap-timeout", 1), ateletpb.UploadMode_UPLOAD_MODE_DEFERRED)
+			errCh <- err
+		}()
+
+		select {
+		case <-started:
+		case err := <-errCh:
+			t.Fatalf("Checkpoint returned before reaching worker: %v", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for Checkpoint to reach worker")
+		}
+
+		var err error
+		select {
+		case err = <-errCh:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for Checkpoint to fail after checkpointTimeout")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) && status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("Checkpoint err = %v, want DeadlineExceeded", err)
+		}
+
+		unlock, err := a.s.lockActor(t.Context(), pluginActorUID)
+		if err != nil {
+			t.Fatalf("lockActor after timed-out Checkpoint: %v", err)
+		}
+		unlock()
+	})
+}
+
+// A worker that is unreachable when Checkpoint calls it fails the checkpoint
+// with Unavailable, however many times in a row, so ateapi keeps the actor
+// SUSPENDING for a retry instead of crashing an actor whose state only the
+// worker holds. The retry checkpoints once the worker answers again.
+func TestCheckpointKeepsWorkerUnavailable(t *testing.T) {
+	a := runPluginActor(t)
+	snap := a.snapshot("pause-snap-1", 1)
+	checkpointCode := func() codes.Code {
+		_, err := a.checkpoint(t, snap, ateletpb.UploadMode_UPLOAD_MODE_DEFERRED)
+		return apierror.Code(err)
+	}
+
+	a.worker.checkpointErr = status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial unix /var/lib/ate/worker/sock: connect: no such file or directory"`)
+	for i := 1; i <= 5; i++ {
+		if got := checkpointCode(); got != codes.Unavailable {
+			t.Fatalf("Checkpoint %d with the worker unreachable: code = %v, want %v", i, got, codes.Unavailable)
+		}
+	}
+	a.worker.checkpointErr = nil
+	if got := checkpointCode(); got != codes.OK {
+		t.Fatalf("Checkpoint with the worker back: code = %v, want %v", got, codes.OK)
+	}
 }

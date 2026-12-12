@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,9 +18,9 @@ import (
 	"context"
 	"testing"
 
+	"go.ate.dev/substrate/api/objectstore/v1"
 	"go.ate.dev/substrate/internal/ateinterceptors"
 	"go.ate.dev/substrate/internal/resources"
-	objectstorev1 "go.ate.dev/substrate/pkg/proto/objectstorepb/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -31,11 +31,11 @@ type failingControlPlugin struct {
 	err error
 }
 
-func (p failingControlPlugin) CleanupSnapshot(context.Context, *objectstorev1.CleanupSnapshotRequest, ...grpc.CallOption) (*objectstorev1.CleanupSnapshotResponse, error) {
+func (p failingControlPlugin) CleanupSnapshot(context.Context, *objectstore.CleanupSnapshotRequest, ...grpc.CallOption) (*objectstore.CleanupSnapshotResponse, error) {
 	return nil, p.err
 }
 
-func (p failingControlPlugin) CopySnapshot(context.Context, *objectstorev1.CopySnapshotRequest, ...grpc.CallOption) (*objectstorev1.CopySnapshotResponse, error) {
+func (p failingControlPlugin) CopySnapshot(context.Context, *objectstore.CopySnapshotRequest, ...grpc.CallOption) (*objectstore.CopySnapshotResponse, error) {
 	return nil, p.err
 }
 
@@ -55,7 +55,7 @@ func TestObjectStorePluginErrorCodeToClient(t *testing.T) {
 		{codes.FailedPrecondition, codes.Internal},
 	} {
 		t.Run(tc.pluginCode.String(), func(t *testing.T) {
-			w := &ActorWorkflow{objectStorePlugin: failingControlPlugin{err: status.Error(tc.pluginCode, "plugin failed")}}
+			w := &ActorWorkflow{gates: testGates, objectStorePlugin: failingControlPlugin{err: status.Error(tc.pluginCode, "plugin failed")}}
 			for name, call := range map[string]func(context.Context) error{
 				"cleanup": func(ctx context.Context) error { return w.cleanupSnapshot(ctx, prefix) },
 				"copy":    func(ctx context.Context) error { return w.copySnapshot(ctx, prefix, prefix) },

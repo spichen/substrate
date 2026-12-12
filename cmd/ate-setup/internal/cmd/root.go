@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,6 +25,7 @@ import (
 	"go.ate.dev/substrate/cmd/ate-setup/internal/config"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/log"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/steps"
+	"go.ate.dev/substrate/cmd/ate-setup/internal/upgradepolicy"
 	"go.ate.dev/substrate/internal/version"
 )
 
@@ -50,6 +51,10 @@ var env *steps.Env
 // from Execute, which cobra's PersistentPostRunE does not reach.
 var resolved *config.Resolved
 
+// inputSubstrateVersion is the source release from an input record. A failure
+// before env exists retains it so the retry is checked against the same source.
+var inputSubstrateVersion string
+
 // recordAnnotation says whether a command's runs are recorded: "yes" or "no".
 // The nearest command that carries it, the command itself or an ancestor,
 // decides, so the deploy subtree opts in once and a component added later
@@ -59,15 +64,35 @@ var resolved *config.Resolved
 // Commands that install nothing -- delete, publish, setup -- are not marked.
 const recordAnnotation = "record"
 
+// clusterAnnotation says whether a command contacts a cluster: "no" for one
+// that does not. As with recordAnnotation, the nearest annotated command
+// decides. A command marked "no" gets an environment without a Kubernetes
+// client, so it runs on a host with no kubeconfig.
+const clusterAnnotation = "cluster"
+
+// nearestAnnotation returns the value of key on cmd or its nearest ancestor
+// that carries it.
+func nearestAnnotation(cmd *cobra.Command, key string) (string, bool) {
+	for c := cmd; c != nil; c = c.Parent() {
+		if v, ok := c.Annotations[key]; ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
 // recordsRun reports whether the nearest annotated command, cmd or an
 // ancestor, opted in.
 func recordsRun(cmd *cobra.Command) bool {
-	for c := cmd; c != nil; c = c.Parent() {
-		if v, ok := c.Annotations[recordAnnotation]; ok {
-			return v == "yes"
-		}
-	}
-	return false
+	v, _ := nearestAnnotation(cmd, recordAnnotation)
+	return v == "yes"
+}
+
+// needsCluster reports whether cmd contacts a cluster. Commands do unless
+// marked otherwise.
+func needsCluster(cmd *cobra.Command) bool {
+	v, _ := nearestAnnotation(cmd, clusterAnnotation)
+	return v != "no"
 }
 
 var rootCmd = &cobra.Command{
@@ -89,6 +114,12 @@ is present (skipped for --kind, and by NO_DEV_ENV=1).`,
 	// the two copies sandwich anything written in between.
 	SilenceErrors: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		// The command tree is reusable in tests. A failed invocation must not
+		// leave recordable state for the next one.
+		env = nil
+		resolved = nil
+		inputSubstrateVersion = ""
+
 		// Commands that touch neither config nor cluster (help, version,
 		// completion) opt out by way of not being run through this path.
 		// cmd.Flags() rather than the root's persistent set: cobra parses a
@@ -101,11 +132,27 @@ is present (skipped for --kind, and by NO_DEV_ENV=1).`,
 		if err != nil {
 			return err
 		}
-		resolved = cfg.Resolved()
+		if cfg.HasInstallRecord {
+			inputSubstrateVersion = cfg.RecordedSubstrateVersion
+		}
+		runResolved := cfg.Resolved()
 
 		// Reported before the cluster is touched, so the settings are on
 		// screen even when connecting fails.
-		resolved.Report(log.Writer(), config.ReportOptions{OmitDefaults: noReportDefaults})
+		runResolved.Report(log.Writer(), config.ReportOptions{OmitDefaults: noReportDefaults})
+		if isDeployCommand(cmd) && recordsRun(cmd) {
+			if err := checkDeployUpgrade(cfg); err != nil {
+				return err
+			}
+		}
+		// A rejected transition should not write a retry artifact that loses
+		// the source release and can bypass the same check on retry.
+		resolved = runResolved
+
+		if !needsCluster(cmd) {
+			env = steps.NewLocalEnv(cfg)
+			return nil
+		}
 
 		// Populate the kubeconfig before any client is built, for the
 		// GKE-from-.ate-dev-env.sh flow.
@@ -144,6 +191,22 @@ func isDeployCommand(cmd *cobra.Command) bool {
 	return false
 }
 
+func checkDeployUpgrade(cfg *config.Config) error {
+	if !cfg.HasInstallRecord || !cfg.Images.IsPrebuilt() {
+		return nil
+	}
+	// A fresh install can fail before an environment exists to identify its
+	// target release. Its failure artifact must remain usable for the retry
+	// command recordRun prints.
+	if cfg.FailedInstallRecord && cfg.RecordedSubstrateVersion == "" {
+		return nil
+	}
+	if err := upgradepolicy.CheckUpgrade(cfg.RecordedSubstrateVersion, cfg.Images.TagWithoutDigest()); err != nil {
+		return fmt.Errorf("checking release transition: %w", err)
+	}
+	return nil
+}
+
 // recordRun writes what this run used, so the next one can reproduce it by
 // pointing --config at the file. Recording is best effort: an install that
 // worked must not be reported as failed because a directory was read-only.
@@ -160,10 +223,10 @@ func recordRun(cmd *cobra.Command, runErr error) {
 	}
 	context := resolved.ClusterKey()
 
-	// Recorded so the file says what the cluster runs. Left out when the run
-	// failed before it had an environment to ask.
-	var version string
-	if env != nil {
+	// A successful run records its target. A failed run keeps the input source:
+	// a partial deploy cannot prove that the cluster reached the target.
+	version := inputSubstrateVersion
+	if runErr == nil && env != nil {
 		version = env.SubstrateVersion()
 	}
 
@@ -191,10 +254,7 @@ func recordRun(cmd *cobra.Command, runErr error) {
 	}
 }
 
-// Root is the command tree, for callers that need to inspect it rather than
-// run it. hack/install-ate.sh translates the historical installer flags into
-// ate-setup command lines, and its test resolves each one against this to check
-// it still names a command that exists.
+// Root is the command tree, for tests that run it in-process.
 func Root() *cobra.Command { return rootCmd }
 
 // Execute runs the command tree.
@@ -209,6 +269,11 @@ func Execute() {
 	// ExecuteC reports which command ran, which the failure record needs and
 	// Execute does not return.
 	executed, err := rootCmd.ExecuteC()
+	// Cobra rejects an unknown command only at the root. Below it, a command
+	// that only groups others prints its help for any argument and succeeds.
+	if err == nil && !executed.Runnable() && executed.Flags().NArg() > 0 {
+		err = fmt.Errorf("unknown command %q for %q", executed.Flags().Arg(0), executed.CommandPath())
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		// After the error, so the retry line is the last thing on screen:

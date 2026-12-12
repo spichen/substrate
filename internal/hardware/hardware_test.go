@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,7 +18,7 @@ import (
 	"runtime"
 	"testing"
 
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -34,45 +34,45 @@ func TestProbeHost(t *testing.T) {
 }
 
 func TestMatches(t *testing.T) {
-	runtimeWith := func(class, ver string, attrs ...*ateapipb.AttributeEntry) *ateapipb.ActorSandboxRuntime {
-		return &ateapipb.ActorSandboxRuntime{
+	runtimeWith := func(class, ver string, attrs ...*ateapi.AttributeEntry) *ateapi.ActorSandboxRuntime {
+		return &ateapi.ActorSandboxRuntime{
 			SandboxClass: class,
-			Version: &ateapipb.VersionedSandboxCompat{
+			Version: &ateapi.VersionedSandboxCompat{
 				SchemaVersion: ver,
 				Attributes:    attrs,
 			},
 		}
 	}
 	amd64GVisor := runtimeWith("gvisor", "v1",
-		&ateapipb.AttributeEntry{Key: AttrArchitecture, Value: "amd64"},
-		&ateapipb.AttributeEntry{Key: AttrCPUFeatures, Value: "7"},
+		&ateapi.AttributeEntry{Key: AttrArchitecture, Value: "amd64"},
+		&ateapi.AttributeEntry{Key: AttrCPUFeatures, Value: "7"},
 	)
 	amd64GVisorReordered := runtimeWith("gvisor", "v1",
-		&ateapipb.AttributeEntry{Key: AttrCPUFeatures, Value: "7"},
-		&ateapipb.AttributeEntry{Key: AttrArchitecture, Value: "amd64"},
+		&ateapi.AttributeEntry{Key: AttrCPUFeatures, Value: "7"},
+		&ateapi.AttributeEntry{Key: AttrArchitecture, Value: "amd64"},
 	)
 	arm64GVisor := runtimeWith("gvisor", "v1",
-		&ateapipb.AttributeEntry{Key: AttrArchitecture, Value: "arm64"},
-		&ateapipb.AttributeEntry{Key: AttrCPUFeatures, Value: "7"},
+		&ateapi.AttributeEntry{Key: AttrArchitecture, Value: "arm64"},
+		&ateapi.AttributeEntry{Key: AttrCPUFeatures, Value: "7"},
 	)
 	amd64MicroVM := runtimeWith("microvm", "v1",
-		&ateapipb.AttributeEntry{Key: AttrArchitecture, Value: "amd64"},
-		&ateapipb.AttributeEntry{Key: AttrCPUFeatures, Value: "7"},
+		&ateapi.AttributeEntry{Key: AttrArchitecture, Value: "amd64"},
+		&ateapi.AttributeEntry{Key: AttrCPUFeatures, Value: "7"},
 	)
 	amd64GVisorV2 := runtimeWith("gvisor", "v2",
-		&ateapipb.AttributeEntry{Key: AttrArchitecture, Value: "amd64"},
-		&ateapipb.AttributeEntry{Key: AttrCPUFeatures, Value: "7"},
+		&ateapi.AttributeEntry{Key: AttrArchitecture, Value: "amd64"},
+		&ateapi.AttributeEntry{Key: AttrCPUFeatures, Value: "7"},
 	)
 	amd64GVisorExtraAttr := runtimeWith("gvisor", "v1",
-		&ateapipb.AttributeEntry{Key: AttrArchitecture, Value: "amd64"},
-		&ateapipb.AttributeEntry{Key: AttrCPUFeatures, Value: "7"},
-		&ateapipb.AttributeEntry{Key: AttrSandboxBundleHash, Value: "sha256:abc"},
+		&ateapi.AttributeEntry{Key: AttrArchitecture, Value: "amd64"},
+		&ateapi.AttributeEntry{Key: AttrCPUFeatures, Value: "7"},
+		&ateapi.AttributeEntry{Key: AttrSandboxBundleHash, Value: "sha256:abc"},
 	)
 
 	tests := []struct {
 		name   string
-		worker *ateapipb.ActorSandboxRuntime
-		snap   *ateapipb.ActorSandboxRuntime
+		worker *ateapi.ActorSandboxRuntime
+		snap   *ateapi.ActorSandboxRuntime
 		want   bool
 	}{
 		{"nil snapshot imposes no constraint", amd64GVisor, nil, true},
@@ -84,7 +84,7 @@ func TestMatches(t *testing.T) {
 		{"attribute only the worker has is ignored", amd64GVisorExtraAttr, amd64GVisor, true},
 		{"attribute missing on worker fails", amd64GVisor, amd64GVisorExtraAttr, false},
 		{"nil worker fails when snapshot is stamped", nil, amd64GVisor, false},
-		{"nil version fails", &ateapipb.ActorSandboxRuntime{SandboxClass: "gvisor"}, amd64GVisor, false},
+		{"nil version fails", &ateapi.ActorSandboxRuntime{SandboxClass: "gvisor"}, amd64GVisor, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -96,33 +96,36 @@ func TestMatches(t *testing.T) {
 }
 
 func TestMatchesCompat(t *testing.T) {
-	compat := func(ver string, attrs ...*ateapipb.AttributeEntry) *ateapipb.VersionedSandboxCompat {
-		return &ateapipb.VersionedSandboxCompat{SchemaVersion: ver, Attributes: attrs}
+	compat := func(ver string, attrs ...*ateapi.AttributeEntry) *ateapi.VersionedSandboxCompat {
+		return &ateapi.VersionedSandboxCompat{SchemaVersion: ver, Attributes: attrs}
 	}
-	amd64 := &ateapipb.AttributeEntry{Key: AttrArchitecture, Value: "amd64"}
-	arm64 := &ateapipb.AttributeEntry{Key: AttrArchitecture, Value: "arm64"}
-	hash := &ateapipb.AttributeEntry{Key: AttrSandboxBundleHash, Value: "sha256:abc"}
-	cpuBits := func(val string) *ateapipb.AttributeEntry {
-		return &ateapipb.AttributeEntry{Key: AttrCPUFeatures, Value: val}
+	amd64 := &ateapi.AttributeEntry{Key: AttrArchitecture, Value: "amd64"}
+	arm64 := &ateapi.AttributeEntry{Key: AttrArchitecture, Value: "arm64"}
+	hash := &ateapi.AttributeEntry{Key: AttrSandboxBundleHash, Value: "sha256:abc"}
+	cpuBits := func(val string) *ateapi.AttributeEntry {
+		return &ateapi.AttributeEntry{Key: AttrCPUFeatures, Value: val}
 	}
 
-	// Build >64-bit masks so the subset check spans mask words.
-	highSnap, err := EncodeCPUFeatures("amd64", []string{"pni", "avx2", "avx512_bf16"})
-	if err != nil {
-		t.Fatal(err)
+	// Build >64-bit masks so the subset check spans mask words, from gVisor's
+	// blocks: 0 is CPUID.1:ECX (pni bit 0), 1 CPUID.1:EDX (sse2 bit 26), 2
+	// CPUID.7:EBX (avx2 bit 5), 8 CPUID.7.1:EAX (avx_vnni bit 4, avx512_bf16
+	// bit 5).
+	mask := func(blocks string) string {
+		t.Helper()
+		m, err := EncodeCPUFeatureMask(blocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
 	}
-	highWorkerSuperset, err := EncodeCPUFeatures("amd64", []string{"pni", "sse2", "avx2", "avx_vnni", "avx512_bf16"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	highWorkerMissingOne, err := EncodeCPUFeatures("amd64", []string{"pni", "sse2", "avx2", "avx_vnni"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	const blocks3to7 = ",0x00000000,0x00000000,0x00000000,0x00000000,0x00000000"
+	highSnap := mask("0x00000001,0x00000000,0x00000020" + blocks3to7 + ",0x00000020")             // pni, avx2, avx512_bf16
+	highWorkerSuperset := mask("0x00000001,0x04000000,0x00000020" + blocks3to7 + ",0x00000030")   // and sse2, avx_vnni
+	highWorkerMissingOne := mask("0x00000001,0x04000000,0x00000020" + blocks3to7 + ",0x00000010") // without avx512_bf16
 
 	tests := []struct {
 		name         string
-		worker, snap *ateapipb.VersionedSandboxCompat
+		worker, snap *ateapi.VersionedSandboxCompat
 		want         bool
 	}{
 		{"equal", compat("v1", amd64), compat("v1", amd64), true},
@@ -161,12 +164,12 @@ func TestMatchesCompat(t *testing.T) {
 // of the snapshot must hold across comparisons, and the zero value must
 // require nothing.
 func TestRequirement(t *testing.T) {
-	rt := func(cpu string) *ateapipb.ActorSandboxRuntime {
-		return &ateapipb.ActorSandboxRuntime{
+	rt := func(cpu string) *ateapi.ActorSandboxRuntime {
+		return &ateapi.ActorSandboxRuntime{
 			SandboxClass: "gvisor",
-			Version: &ateapipb.VersionedSandboxCompat{
+			Version: &ateapi.VersionedSandboxCompat{
 				SchemaVersion: SchemaVersionV1,
-				Attributes: []*ateapipb.AttributeEntry{
+				Attributes: []*ateapi.AttributeEntry{
 					{Key: AttrArchitecture, Value: "amd64"},
 					{Key: AttrCPUFeatures, Value: cpu},
 				},
@@ -180,7 +183,7 @@ func TestRequirement(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name   string
-		worker *ateapipb.ActorSandboxRuntime
+		worker *ateapi.ActorSandboxRuntime
 		want   bool
 	}{
 		{"worker superset", rt("f"), true},
@@ -192,10 +195,10 @@ func TestRequirement(t *testing.T) {
 			t.Errorf("%s: Matches() = %v, want %v", tc.name, got, tc.want)
 		}
 	}
-	status := &ateapipb.WorkerStatus{SandboxClasses: []*ateapipb.WorkerSandboxClass{{
+	status := &ateapi.WorkerStatus{SandboxClasses: []*ateapi.WorkerSandboxClass{{
 		SandboxClass:       "gvisor",
-		DefaultRuntime:     &ateapipb.WorkerSandboxRuntime{Version: rt("3").GetVersion()},
-		RestorableRuntimes: []*ateapipb.WorkerSandboxRuntime{{Version: rt("f").GetVersion()}},
+		DefaultRuntime:     &ateapi.WorkerSandboxRuntime{Version: rt("3").GetVersion()},
+		RestorableRuntimes: []*ateapi.WorkerSandboxRuntime{{Version: rt("f").GetVersion()}},
 	}}}
 	if got := req.MatchingRuntime(status); !proto.Equal(got, rt("f")) {
 		t.Errorf("MatchingRuntime() = %v, want the restorable superset", got)
@@ -216,15 +219,15 @@ func TestRequirement(t *testing.T) {
 }
 
 func TestMatchingRuntimeAndWorkerMatches(t *testing.T) {
-	compat := func(arch, hash string) *ateapipb.VersionedSandboxCompat {
-		attrs := []*ateapipb.AttributeEntry{{Key: AttrArchitecture, Value: arch}}
+	compat := func(arch, hash string) *ateapi.VersionedSandboxCompat {
+		attrs := []*ateapi.AttributeEntry{{Key: AttrArchitecture, Value: arch}}
 		if hash != "" {
-			attrs = append(attrs, &ateapipb.AttributeEntry{Key: AttrSandboxBundleHash, Value: hash})
+			attrs = append(attrs, &ateapi.AttributeEntry{Key: AttrSandboxBundleHash, Value: hash})
 		}
-		return &ateapipb.VersionedSandboxCompat{SchemaVersion: SchemaVersionV1, Attributes: attrs}
+		return &ateapi.VersionedSandboxCompat{SchemaVersion: SchemaVersionV1, Attributes: attrs}
 	}
-	rt := func(class string, c *ateapipb.VersionedSandboxCompat) *ateapipb.ActorSandboxRuntime {
-		return &ateapipb.ActorSandboxRuntime{SandboxClass: class, Version: c}
+	rt := func(class string, c *ateapi.VersionedSandboxCompat) *ateapi.ActorSandboxRuntime {
+		return &ateapi.ActorSandboxRuntime{SandboxClass: class, Version: c}
 	}
 
 	defCompat := compat("amd64", "v2-hash")
@@ -233,17 +236,17 @@ func TestMatchingRuntimeAndWorkerMatches(t *testing.T) {
 	defRT := rt("gvisor", defCompat)
 	unmatchedRT := rt("gvisor", compat("arm64", "v2-hash"))
 
-	status := &ateapipb.WorkerStatus{SandboxClasses: []*ateapipb.WorkerSandboxClass{{
+	status := &ateapi.WorkerStatus{SandboxClasses: []*ateapi.WorkerSandboxClass{{
 		SandboxClass:       "gvisor",
-		DefaultRuntime:     &ateapipb.WorkerSandboxRuntime{Version: defCompat},
-		RestorableRuntimes: []*ateapipb.WorkerSandboxRuntime{{Version: restorable1}, {Version: restorable2}},
+		DefaultRuntime:     &ateapi.WorkerSandboxRuntime{Version: defCompat},
+		RestorableRuntimes: []*ateapi.WorkerSandboxRuntime{{Version: restorable1}, {Version: restorable2}},
 	}}}
 
 	t.Run("nil snap matches any worker status and returns the default", func(t *testing.T) {
 		if !WorkerMatches(nil, nil) {
 			t.Errorf("WorkerMatches(nil, nil) = false, want true")
 		}
-		if !WorkerMatches(&ateapipb.WorkerStatus{}, nil) {
+		if !WorkerMatches(&ateapi.WorkerStatus{}, nil) {
 			t.Errorf("WorkerMatches(empty, nil) = false, want true")
 		}
 		if got := MatchingRuntime(status, nil); !proto.Equal(got, defRT) {
@@ -303,13 +306,13 @@ func TestMatchingRuntimeAndWorkerMatches(t *testing.T) {
 			t.Errorf("RuntimeFor(status, nil) = %v, want %v", got, defRT)
 		}
 		// A worker that reported no classes runs the actor under none.
-		if got := RuntimeFor(&ateapipb.WorkerStatus{}, unmatchedRT); got != nil {
+		if got := RuntimeFor(&ateapi.WorkerStatus{}, unmatchedRT); got != nil {
 			t.Errorf("RuntimeFor(empty, unmatchedRT) = %v, want nil", got)
 		}
 	})
 
 	t.Run("ColdBootRuntime before registration", func(t *testing.T) {
-		if got := ColdBootRuntime(&ateapipb.WorkerStatus{}); got != nil {
+		if got := ColdBootRuntime(&ateapi.WorkerStatus{}); got != nil {
 			t.Errorf("ColdBootRuntime(empty) = %v, want nil", got)
 		}
 		if got := ColdBootRuntime(nil); got != nil {
@@ -319,4 +322,125 @@ func TestMatchingRuntimeAndWorkerMatches(t *testing.T) {
 			t.Errorf("ColdBootRuntime(status) = %v, want %v", got, defRT)
 		}
 	})
+}
+
+func TestWorkerRuntimeFor(t *testing.T) {
+	compat := func(hash string) *ateapi.VersionedSandboxCompat {
+		return &ateapi.VersionedSandboxCompat{SchemaVersion: SchemaVersionV1, Attributes: []*ateapi.AttributeEntry{
+			{Key: AttrArchitecture, Value: "amd64"},
+			{Key: AttrSandboxBundleHash, Value: hash},
+		}}
+	}
+	def := &ateapi.WorkerSandboxRuntime{Version: compat("new"), ActorOverhead: &ateapi.RuntimeOverhead{MemoryBytes: 4 << 20}}
+	old := &ateapi.WorkerSandboxRuntime{Version: compat("old"), ActorOverhead: &ateapi.RuntimeOverhead{MemoryBytes: 16 << 20}}
+	status := &ateapi.WorkerStatus{SandboxClasses: []*ateapi.WorkerSandboxClass{{
+		SandboxClass:       "microvm",
+		DefaultRuntime:     def,
+		RestorableRuntimes: []*ateapi.WorkerSandboxRuntime{old},
+	}}}
+	stamp := func(c *ateapi.VersionedSandboxCompat) *ateapi.ActorSandboxRuntime {
+		return &ateapi.ActorSandboxRuntime{SandboxClass: "microvm", Version: c}
+	}
+	for _, tc := range []struct {
+		name string
+		snap *ateapi.ActorSandboxRuntime
+		want *ateapi.WorkerSandboxRuntime
+	}{
+		{name: "cold boot runs the default", want: def},
+		{name: "a restore runs the matching runtime", snap: stamp(compat("old")), want: old},
+		{name: "a snapshot nothing restores cold boots on the default", snap: stamp(compat("gone")), want: def},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRequirement(tc.snap)
+			got := r.WorkerRuntimeFor(status)
+			if got != tc.want {
+				t.Errorf("WorkerRuntimeFor() = %v, want %v", got, tc.want)
+			}
+			// it is the runtime RuntimeFor stamps
+			if stamped := r.RuntimeFor(status); !proto.Equal(stamped.GetVersion(), got.GetVersion()) {
+				t.Errorf("RuntimeFor() = %v, which is not WorkerRuntimeFor()'s %v", stamped, got)
+			}
+		})
+	}
+	if got := NewRequirement(nil).WorkerRuntimeFor(&ateapi.WorkerStatus{}); got != nil {
+		t.Errorf("WorkerRuntimeFor() before registration = %v, want nil", got)
+	}
+}
+
+func TestBestRuntime(t *testing.T) {
+	compat := func(hash string) *ateapi.VersionedSandboxCompat {
+		return &ateapi.VersionedSandboxCompat{SchemaVersion: SchemaVersionV1, Attributes: []*ateapi.AttributeEntry{
+			{Key: AttrArchitecture, Value: "amd64"},
+			{Key: AttrSandboxBundleHash, Value: hash},
+		}}
+	}
+	def := &ateapi.WorkerSandboxRuntime{Version: compat("v2"), ActorOverhead: &ateapi.RuntimeOverhead{MemoryBytes: 4 << 20}}
+	restorable1 := &ateapi.WorkerSandboxRuntime{Version: compat("v1"), ActorOverhead: &ateapi.RuntimeOverhead{MemoryBytes: 8 << 20}}
+	restorable0 := &ateapi.WorkerSandboxRuntime{Version: compat("v0"), ActorOverhead: &ateapi.RuntimeOverhead{MemoryBytes: 16 << 20}}
+	status := &ateapi.WorkerStatus{SandboxClasses: []*ateapi.WorkerSandboxClass{{
+		SandboxClass:       "microvm",
+		DefaultRuntime:     def,
+		RestorableRuntimes: []*ateapi.WorkerSandboxRuntime{restorable1, restorable0},
+	}}}
+	stamp := func(class string, c *ateapi.VersionedSandboxCompat) *ateapi.ActorSandboxRuntime {
+		return &ateapi.ActorSandboxRuntime{SandboxClass: class, Version: c}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		status       *ateapi.WorkerStatus
+		snap         *ateapi.ActorSandboxRuntime
+		wantRuntime  *ateapi.WorkerSandboxRuntime
+		wantFidelity ateapi.SnapshotFidelity
+	}{
+		{
+			name:         "zero requirement returns DefaultRuntime at MEMORY",
+			status:       status,
+			snap:         nil,
+			wantRuntime:  def,
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		},
+		{
+			name:         "zero requirement before registration returns nil and UNSPECIFIED",
+			status:       &ateapi.WorkerStatus{},
+			snap:         nil,
+			wantRuntime:  nil,
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED,
+		},
+		{
+			name:         "matches DefaultRuntime at MEMORY",
+			status:       status,
+			snap:         stamp("microvm", compat("v2")),
+			wantRuntime:  def,
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		},
+		{
+			name:         "matches RestorableRuntime at MEMORY over DefaultRuntime fallback",
+			status:       status,
+			snap:         stamp("microvm", compat("v0")),
+			wantRuntime:  restorable0,
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		},
+		{
+			name:         "mismatched runtime of same class falls back to DefaultRuntime at ROOTFS",
+			status:       status,
+			snap:         stamp("microvm", compat("gone")),
+			wantRuntime:  def,
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+		},
+		{
+			name:         "different sandbox class returns nil and UNSPECIFIED",
+			status:       status,
+			snap:         stamp("gvisor", compat("v2")),
+			wantRuntime:  nil,
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRT, gotFidelity := NewRequirement(tc.snap).BestRuntime(tc.status)
+			if gotRT != tc.wantRuntime || gotFidelity != tc.wantFidelity {
+				t.Errorf("BestRuntime() = (%v, %v), want (%v, %v)", gotRT, gotFidelity, tc.wantRuntime, tc.wantFidelity)
+			}
+		})
+	}
 }

@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,17 +16,22 @@
 // to represent metadata for the Substrate API.
 package model
 
+// TODO: Rename to grpcmodel to match k8smodel.
+
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/bufbuild/protocompile"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"k8s.io/gengo/v2/codetags"
 
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
+	"go.ate.dev/substrate/api/ateapi/v1"
 )
 
 // sourceFileName is an arbitrary internal label: Build only ever compiles
@@ -44,12 +49,12 @@ type API struct {
 	// ateapi.proto's single "Control" service.
 	Services []Service
 	// Messages lists every message declared in the file, top-level and
-	// nested, flattened into one slice. For example, "ateapi.Actor" and
-	// "ateapi.ResourceMetadata" both appear here as top-level entries.
+	// nested, flattened into one slice. For example, "substrate.ateapi.v1.Actor" and
+	// "substrate.ateapi.v1.ResourceMetadata" both appear here as top-level entries.
 	Messages []Message
 	// Enums lists every enum declared in the file, top-level and nested,
 	// flattened the same way as Messages. For example, the top-level
-	// "ateapi.ActorState" appears here.
+	// "substrate.ateapi.v1.ActorState" appears here.
 	Enums []Enum
 }
 
@@ -65,7 +70,7 @@ func (a API) MessagesByFullName() map[protoreflect.FullName]Message {
 
 // Service is one RPC service. For example, ateapi.proto's "Control" service.
 type Service struct {
-	// FullName is the service's proto full name. For example, "ateapi.Control".
+	// FullName is the service's proto full name. For example, "substrate.ateapi.v1.Control".
 	FullName protoreflect.FullName
 	// Name is the service's short name. For example, "Control".
 	Name protoreflect.Name
@@ -85,21 +90,26 @@ type Method struct {
 	// Comment is the method's leading doc comment. For example, "Create a
 	// new Actor deriving from a given ActorTemplate."
 	Comment string
+	// Tags are Comment's directives, parsed as for Field.Tags.
+	Tags []codetags.Tag
 	// InputName is the full name of the request message, for linking. For
-	// example, "ateapi.CreateActorRequest" for CreateActor.
+	// example, "substrate.ateapi.v1.CreateActorRequest" for CreateActor.
 	InputName protoreflect.FullName
 	// OutputName is the full name of the response message, for linking.
-	// For example, "ateapi.Actor" for CreateActor - most standard methods
+	// For example, "substrate.ateapi.v1.Actor" for CreateActor - most standard methods
 	// return the resource itself rather than a wrapper message.
 	OutputName protoreflect.FullName
 
-	// Resource is the resource the method's (ateapi.method) annotation
+	// Resource is the resource the method's (substrate.ateapi.v1.method) annotation
 	// names, or "" if the method has none. For example, "Actor" for
 	// SuspendActor, or "EgressPolicy" for GetActorEgressPolicy.
 	Resource string
+	// PreviewGate is the preview gate the method annotation names, or "" if
+	// the method needs none. For example, "ExternalVolumes".
+	PreviewGate string
 
 	// ServiceFullName is the declaring service's full name. For example,
-	// "ateapi.Control".
+	// "substrate.ateapi.v1.Control".
 	ServiceFullName protoreflect.FullName
 	// ServiceName is the declaring service's short name. For example, "Control".
 	ServiceName protoreflect.Name
@@ -108,28 +118,29 @@ type Method struct {
 // Message is one message declared in the file, top-level or nested.
 type Message struct {
 	// FullName is the message's proto full name. For example,
-	// "ateapi.ResourceMetadata".
+	// "substrate.ateapi.v1.ResourceMetadata".
 	FullName protoreflect.FullName
 	// Name is the message's short name, with its enclosing message's name
 	// dotted in front for a nested type. For example, "ResourceMetadata"
-	// for a top-level message. ateapi.proto has no nested message today; a
-	// nested message named "Child" inside "Parent" would read "Parent.Child"
-	// here.
+	// for a top-level message, or "ResumeActorRequest.Options" for a nested
+	// message.
 	Name string
 	// ParentFullName is the enclosing message's full name, or "" for a
-	// top-level message. For example, "" for "ateapi.ResourceMetadata".
+	// top-level message. For example, "" for "substrate.ateapi.v1.ResourceMetadata".
 	ParentFullName protoreflect.FullName
 	// Comment is the message's leading doc comment. For example,
 	// "ResourceMetadata holds the common fields carried by every Substrate
 	// resource."
 	Comment string
+	// Tags are Comment's directives, parsed as for Field.Tags.
+	Tags []codetags.Tag
 	// Fields lists the message's fields, in declaration order. For
 	// example, ResourceMetadata's atespace, name, uid, version,
 	// create_time, update_time.
 	Fields []Field
-	// ResourceAnnotation is the message's (ateapi.resource) annotation, or
+	// ResourceAnnotation is the message's (substrate.ateapi.v1.resource) annotation, or
 	// nil if the message isn't a resource. For example, non-nil for
-	// "ateapi.Actor"; nil for "ateapi.ResourceMetadata".
+	// "substrate.ateapi.v1.Actor"; nil for "substrate.ateapi.v1.ResourceMetadata".
 	ResourceAnnotation *ResourceAnnotation
 }
 
@@ -138,7 +149,7 @@ func (m Message) IsResource() bool {
 	return m.ResourceAnnotation != nil
 }
 
-// ResourceAnnotation is a resource message's (ateapi.resource) annotation.
+// ResourceAnnotation is a resource message's (substrate.ateapi.v1.resource) annotation.
 type ResourceAnnotation struct {
 	// Parents lists the resource types this resource is a subresource of:
 	// another resource's message name, or GlobalParent. For example,
@@ -151,10 +162,21 @@ type ResourceAnnotation struct {
 	// Scope is whether a top-level resource belongs to an atespace. For
 	// example, SCOPE_ATESPACE for Actor, or SCOPE_GLOBAL for Worker. Set
 	// only on a top-level resource: a subresource has its parent's scope.
-	Scope ateapipb.Scope
+	Scope ateapi.Scope
 	// Plural is the resource's plural name. For example, "AccessPolicies"
 	// for AccessPolicy.
 	Plural string
+}
+
+// FieldPreviewGate is the preview gate of a field's
+// (substrate.ateapi.v1.field) annotation.
+type FieldPreviewGate struct {
+	// Name is the gate, as --preview spells it. For example,
+	// "ExternalVolumes".
+	Name string
+	// AllowWhenDisabled is true if the field may be set while the gate is
+	// disabled. For example, true for ActorStatus.external_volumes.
+	AllowWhenDisabled bool
 }
 
 // Field is one field declared on a Message.
@@ -168,6 +190,14 @@ type Field struct {
 	// Comment is the field's leading doc comment. For example, "version is
 	// increased on every mutation." for ResourceMetadata.version.
 	Comment string
+	// Tags are Comment's +k8s: directives, parsed as validation-gen parses
+	// them. For example, Name "k8s:maxLength" and Value "1024" for
+	// "+k8s:maxLength=1024".
+	Tags []codetags.Tag
+	// PreviewGate is the preview gate the field's (substrate.ateapi.v1.field)
+	// annotation names, or nil if the field has none. For example, Name
+	// "ExternalVolumes" for Volume.external.
+	PreviewGate *FieldPreviewGate
 
 	// Repeated is true for a `repeated` field, not a map - see
 	// MapValueKind for those. For example, true for
@@ -189,15 +219,15 @@ type Field struct {
 	Kind protoreflect.Kind
 	// TypeFullName is set only for a singular or repeated message/enum
 	// field. Empty for scalars and maps - see MapValueFullName for a map's
-	// value type. For example, "ateapi.ResourceMetadata" for Actor.metadata
-	// (`ResourceMetadata metadata = 1;`), or "ateapi.ActorState" for
+	// value type. For example, "substrate.ateapi.v1.ResourceMetadata" for Actor.metadata
+	// (`ResourceMetadata metadata = 1;`), or "substrate.ateapi.v1.ActorState" for
 	// ActorStatus.state (`ActorState state = 1;`).
 	TypeFullName protoreflect.FullName
 	// TypeIsExternal is true when the type isn't declared in this proto
 	// file (for example, an imported well-known type). For example, true
 	// for ResourceMetadata.create_time (google.protobuf.Timestamp,
 	// imported from google/protobuf/timestamp.proto); false for
-	// Actor.metadata (ateapi.ResourceMetadata, declared in ateapi.proto
+	// Actor.metadata (substrate.ateapi.v1.ResourceMetadata, declared in ateapi.proto
 	// itself).
 	TypeIsExternal bool
 
@@ -221,12 +251,17 @@ type Field struct {
 	// declares no `optional` field today, so this is always false for
 	// every field this model currently produces.
 	Proto3Optional bool
+
+	// Redacted is true for a field with the debug_redact option, which holds
+	// a secret. For example, true for EnvVar.value
+	// (`string value = 2 [ debug_redact = true ];`).
+	Redacted bool
 }
 
 // Enum is one enum declared in the file, top-level or nested.
 type Enum struct {
-	// FullName is the enum's proto full name. For example, "ateapi.ActorState"
-	// for a top-level enum, or "ateapi.Parent.Status" for one nested inside
+	// FullName is the enum's proto full name. For example, "substrate.ateapi.v1.ActorState"
+	// for a top-level enum, or "substrate.ateapi.v1.Parent.Status" for one nested inside
 	// a Parent message.
 	FullName protoreflect.FullName
 	// Name is the enum's short name, with its enclosing message's name
@@ -234,13 +269,15 @@ type Enum struct {
 	// the top-level enum, or "Parent.Status" for one nested inside Parent.
 	Name string
 	// ParentFullName is the enclosing message's full name, or "" for a
-	// top-level enum. For example, "" for "ateapi.ActorState", or
-	// "ateapi.Parent" for "ateapi.Parent.Status".
+	// top-level enum. For example, "" for "substrate.ateapi.v1.ActorState", or
+	// "substrate.ateapi.v1.Parent" for "substrate.ateapi.v1.Parent.Status".
 	ParentFullName protoreflect.FullName
 	// Comment is the enum's leading doc comment. ateapi.proto's ActorState
 	// has none today, so this is often "" in practice even though the field
 	// is populated the same way as for a message or field.
 	Comment string
+	// Tags are Comment's directives, parsed as for Field.Tags.
+	Tags []codetags.Tag
 	// Values lists the enum's values, in declaration order. For example,
 	// ActorState's ACTOR_STATE_UNSPECIFIED, ACTOR_STATE_RESUMING,
 	// ACTOR_STATE_RUNNING, and so on.
@@ -268,13 +305,14 @@ type EnumValue struct {
 	Number int32
 	// Comment is the value's leading doc comment, or "" when it has none.
 	Comment string
+	// Tags are Comment's directives, parsed as for Field.Tags.
+	Tags []codetags.Tag
 }
 
 // Build compiles source - a single, self-contained proto3 file's raw text -
-// with source info retained, and walks the result into an API. Annotations
-// are read from the generated descriptors compiled into this binary (see
-// generatedOptions), so a message or method that has none, such as one in a
-// test fixture, comes back unannotated.
+// with source info retained, and walks the result into an API. source may be
+// any release's ateapi.proto: annotations are read from source itself (see
+// sourceOptions).
 func Build(ctx context.Context, source string) (*API, error) {
 	compiler := protocompile.Compiler{
 		Resolver: protocompile.WithStandardImports(&protocompile.SourceResolver{
@@ -289,22 +327,30 @@ func Build(ctx context.Context, source string) (*API, error) {
 	if len(files) != 1 {
 		return nil, fmt.Errorf("expected exactly one compiled file, got %d", len(files))
 	}
-	return fromDescriptor(files[0]), nil
+	return fromDescriptor(files[0])
 }
 
 // fromDescriptor walks fd into an API.
-func fromDescriptor(fd protoreflect.FileDescriptor) *API {
+func fromDescriptor(fd protoreflect.FileDescriptor) (*API, error) {
 	api := &API{}
 
 	services := fd.Services()
 	for i := range services.Len() {
-		api.Services = append(api.Services, buildService(fd, services.Get(i)))
+		svc, err := buildService(fd, services.Get(i))
+		if err != nil {
+			return nil, err
+		}
+		api.Services = append(api.Services, svc)
 	}
 
-	collectMessages(fd, fd.Messages(), api)
-	collectEnums(fd, fd.Enums(), api)
+	if err := collectMessages(fd, fd.Messages(), api); err != nil {
+		return nil, err
+	}
+	if err := collectEnums(fd, fd.Enums(), api); err != nil {
+		return nil, err
+	}
 
-	return api
+	return api, nil
 }
 
 // ScopeToService returns a copy of api with only the service named
@@ -387,25 +433,39 @@ func ScopeToService(api *API, serviceName protoreflect.Name) *API {
 	return out
 }
 
-func collectMessages(fd protoreflect.FileDescriptor, mds protoreflect.MessageDescriptors, api *API) {
+func collectMessages(fd protoreflect.FileDescriptor, mds protoreflect.MessageDescriptors, api *API) error {
 	for i := range mds.Len() {
 		md := mds.Get(i)
 		if md.IsMapEntry() {
 			continue // synthetic per-map-field type, never a documented message.
 		}
-		api.Messages = append(api.Messages, buildMessage(fd, md))
-		collectMessages(fd, md.Messages(), api)
-		collectEnums(fd, md.Enums(), api)
+		m, err := buildMessage(fd, md)
+		if err != nil {
+			return err
+		}
+		api.Messages = append(api.Messages, m)
+		if err := collectMessages(fd, md.Messages(), api); err != nil {
+			return err
+		}
+		if err := collectEnums(fd, md.Enums(), api); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-func collectEnums(fd protoreflect.FileDescriptor, eds protoreflect.EnumDescriptors, api *API) {
+func collectEnums(fd protoreflect.FileDescriptor, eds protoreflect.EnumDescriptors, api *API) error {
 	for i := range eds.Len() {
-		api.Enums = append(api.Enums, buildEnum(fd, eds.Get(i)))
+		e, err := buildEnum(fd, eds.Get(i))
+		if err != nil {
+			return err
+		}
+		api.Enums = append(api.Enums, e)
 	}
+	return nil
 }
 
-func buildService(fd protoreflect.FileDescriptor, sd protoreflect.ServiceDescriptor) Service {
+func buildService(fd protoreflect.FileDescriptor, sd protoreflect.ServiceDescriptor) (Service, error) {
 	svc := Service{
 		FullName: sd.FullName(),
 		Name:     sd.Name(),
@@ -414,76 +474,191 @@ func buildService(fd protoreflect.FileDescriptor, sd protoreflect.ServiceDescrip
 	methods := sd.Methods()
 	for i := range methods.Len() {
 		md := methods.Get(i)
+		annotation, err := methodAnnotation(md)
+		if err != nil {
+			return Service{}, err
+		}
+		c := comment(fd, md)
+		tags, err := parseTags(md, c)
+		if err != nil {
+			return Service{}, err
+		}
 		svc.Methods = append(svc.Methods, Method{
 			Name:            md.Name(),
-			Comment:         comment(fd, md),
+			Comment:         c,
+			Tags:            tags,
 			InputName:       md.Input().FullName(),
 			OutputName:      md.Output().FullName(),
-			Resource:        methodResource(md),
+			Resource:        annotation.GetResource(),
+			PreviewGate:     annotation.GetPreviewGate().GetName(),
 			ServiceFullName: svc.FullName,
 			ServiceName:     svc.Name,
 		})
 	}
-	return svc
+	return svc, nil
 }
 
-func buildMessage(fd protoreflect.FileDescriptor, md protoreflect.MessageDescriptor) Message {
+func buildMessage(fd protoreflect.FileDescriptor, md protoreflect.MessageDescriptor) (Message, error) {
+	annotation, err := resourceAnnotation(md)
+	if err != nil {
+		return Message{}, err
+	}
+	c := comment(fd, md)
+	tags, err := parseTags(md, c)
+	if err != nil {
+		return Message{}, err
+	}
 	m := Message{
 		FullName:           md.FullName(),
 		Name:               shortName(fd, md.FullName()),
 		ParentFullName:     parentFullName(md),
-		Comment:            comment(fd, md),
-		ResourceAnnotation: resourceAnnotation(md),
+		Comment:            c,
+		Tags:               tags,
+		ResourceAnnotation: annotation,
 	}
 	fields := md.Fields()
 	for i := range fields.Len() {
-		m.Fields = append(m.Fields, buildField(fd, fields.Get(i)))
+		f, err := buildField(fd, fields.Get(i))
+		if err != nil {
+			return Message{}, err
+		}
+		m.Fields = append(m.Fields, f)
 	}
-	return m
+	return m, nil
 }
 
-// generatedOptions returns the options of the generated descriptor compiled
-// into this binary under d's full name, or nil if there's none. Build reads
-// annotations from there rather than from d: protocompile, compiling the
-// annotations' own definitions from source, fills them in as dynamic
-// messages that the generated ateapipb extension types can't read.
-func generatedOptions(d protoreflect.Descriptor) proto.Message {
-	g, err := protoregistry.GlobalFiles.FindDescriptorByName(d.FullName())
+// sourceOptions returns d's options decoded again with the generated types
+// in this binary. protocompile, compiling the annotations' own definitions
+// from source, fills them in as dynamic messages that the generated ateapi
+// extension types can't read. Decoding again resolves the extensions by field
+// number, so they read the same whatever package the source declares. An
+// option this binary doesn't know, such as an annotation a release declared
+// under another number, is an error rather than a missing annotation.
+func sourceOptions(d protoreflect.Descriptor) (proto.Message, error) {
+	src := d.Options()
+	b, err := proto.Marshal(src)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("while encoding options of %s: %w", d.FullName(), err)
 	}
-	return g.Options()
+	opts := src.ProtoReflect().Type().New().Interface()
+	if err := proto.Unmarshal(b, opts); err != nil {
+		return nil, fmt.Errorf("while decoding options of %s: %w", d.FullName(), err)
+	}
+	if len(opts.ProtoReflect().GetUnknown()) > 0 {
+		return nil, fmt.Errorf("%s has options this apitool doesn't know", d.FullName())
+	}
+	return opts, nil
 }
 
-func methodResource(md protoreflect.MethodDescriptor) string {
-	opts := generatedOptions(md)
-	if opts == nil {
-		return ""
+func methodAnnotation(md protoreflect.MethodDescriptor) (*ateapi.MethodAnnotation, error) {
+	opts, err := sourceOptions(md)
+	if err != nil {
+		return nil, err
 	}
-	return proto.GetExtension(opts, ateapipb.E_Method).(*ateapipb.MethodAnnotation).GetResource()
+	a := proto.GetExtension(opts, ateapi.E_Method).(*ateapi.MethodAnnotation)
+	if len(a.ProtoReflect().GetUnknown()) > 0 {
+		return nil, fmt.Errorf("%s has a method annotation with fields this apitool doesn't know", md.FullName())
+	}
+	if g := a.GetPreviewGate(); g != nil && len(g.ProtoReflect().GetUnknown()) > 0 {
+		return nil, fmt.Errorf("%s has a preview gate with fields this apitool doesn't know", md.FullName())
+	}
+	return a, nil
 }
 
-func resourceAnnotation(md protoreflect.MessageDescriptor) *ResourceAnnotation {
-	opts := generatedOptions(md)
-	if opts == nil || !proto.HasExtension(opts, ateapipb.E_Resource) {
-		return nil
+func fieldPreviewGate(field protoreflect.FieldDescriptor) (*FieldPreviewGate, error) {
+	opts, err := sourceOptions(field)
+	if err != nil {
+		return nil, err
 	}
-	a := proto.GetExtension(opts, ateapipb.E_Resource).(*ateapipb.ResourceAnnotation)
+	a := proto.GetExtension(opts, ateapi.E_Field).(*ateapi.FieldAnnotation)
+	if len(a.ProtoReflect().GetUnknown()) > 0 {
+		return nil, fmt.Errorf("%s has a field annotation with fields this apitool doesn't know", field.FullName())
+	}
+	g := a.GetPreviewGate()
+	if g == nil {
+		return nil, nil
+	}
+	if len(g.ProtoReflect().GetUnknown()) > 0 {
+		return nil, fmt.Errorf("%s has a preview gate with fields this apitool doesn't know", field.FullName())
+	}
+	return &FieldPreviewGate{Name: g.GetName(), AllowWhenDisabled: g.GetAllowWhenDisabled()}, nil
+}
+
+// hasFieldAnnotation reports whether fd declares the (field) FieldOptions
+// extension introduced after v1.0.x.
+func hasFieldAnnotation(fd protoreflect.FileDescriptor) bool {
+	want := ateapi.E_Field.TypeDescriptor()
+	exts := fd.Extensions()
+	for i := range exts.Len() {
+		ext := exts.Get(i)
+		if ext.ContainingMessage().FullName() == want.ContainingMessage().FullName() &&
+			ext.Number() == want.Number() {
+			return true
+		}
+	}
+	return false
+}
+
+// legacyPreviewGate returns the gate from a v1.0.x "+ate:preview=<Gate>" doc
+// comment directive, or nil when comment has none.
+func legacyPreviewGate(comment string) *FieldPreviewGate {
+	const prefix = "+ate:preview="
+	for line := range strings.SplitSeq(internalNote.ReplaceAllString(comment, ""), "\n") {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, prefix); ok {
+			if i := strings.IndexByte(rest, '#'); i >= 0 {
+				rest = rest[:i]
+			}
+			if name := strings.TrimSpace(rest); name != "" {
+				return &FieldPreviewGate{Name: name}
+			}
+		}
+	}
+	return nil
+}
+
+func resourceAnnotation(md protoreflect.MessageDescriptor) (*ResourceAnnotation, error) {
+	opts, err := sourceOptions(md)
+	if err != nil {
+		return nil, err
+	}
+	if !proto.HasExtension(opts, ateapi.E_Resource) {
+		return nil, nil
+	}
+	a := proto.GetExtension(opts, ateapi.E_Resource).(*ateapi.ResourceAnnotation)
+	if len(a.ProtoReflect().GetUnknown()) > 0 {
+		return nil, fmt.Errorf("%s has a resource annotation with fields this apitool doesn't know", md.FullName())
+	}
 	return &ResourceAnnotation{
 		Parents:   a.GetParents(),
 		Singleton: a.GetSingleton(),
 		Scope:     a.GetScope(),
 		Plural:    a.GetPlural(),
-	}
+	}, nil
 }
 
-func buildField(fd protoreflect.FileDescriptor, field protoreflect.FieldDescriptor) Field {
+func buildField(fd protoreflect.FileDescriptor, field protoreflect.FieldDescriptor) (Field, error) {
+	c := comment(fd, field)
+	tags, err := parseTags(field, c)
+	if err != nil {
+		return Field{}, err
+	}
+	gate, err := fieldPreviewGate(field)
+	if err != nil {
+		return Field{}, err
+	}
+	if gate == nil && !hasFieldAnnotation(fd) {
+		gate = legacyPreviewGate(c)
+	}
 	f := Field{
-		Name:     field.Name(),
-		Number:   int32(field.Number()),
-		Comment:  comment(fd, field),
-		Repeated: field.IsList(),
-		Kind:     field.Kind(),
+		Name:        field.Name(),
+		Number:      int32(field.Number()),
+		Comment:     c,
+		Tags:        tags,
+		PreviewGate: gate,
+		Repeated:    field.IsList(),
+		Kind:        field.Kind(),
+		Redacted:    field.Options().(*descriptorpb.FieldOptions).GetDebugRedact(),
 	}
 
 	switch {
@@ -518,26 +693,38 @@ func buildField(fd protoreflect.FileDescriptor, field protoreflect.FieldDescript
 		}
 	}
 
-	return f
+	return f, nil
 }
 
-func buildEnum(fd protoreflect.FileDescriptor, ed protoreflect.EnumDescriptor) Enum {
+func buildEnum(fd protoreflect.FileDescriptor, ed protoreflect.EnumDescriptor) (Enum, error) {
+	c := comment(fd, ed)
+	tags, err := parseTags(ed, c)
+	if err != nil {
+		return Enum{}, err
+	}
 	e := Enum{
 		FullName:       ed.FullName(),
 		Name:           shortName(fd, ed.FullName()),
 		ParentFullName: parentFullName(ed),
-		Comment:        comment(fd, ed),
+		Comment:        c,
+		Tags:           tags,
 	}
 	values := ed.Values()
 	for i := range values.Len() {
 		v := values.Get(i)
+		c := comment(fd, v)
+		tags, err := parseTags(v, c)
+		if err != nil {
+			return Enum{}, err
+		}
 		e.Values = append(e.Values, EnumValue{
 			Name:    v.Name(),
 			Number:  int32(v.Number()),
-			Comment: comment(fd, v),
+			Comment: c,
+			Tags:    tags,
 		})
 	}
-	return e
+	return e, nil
 }
 
 func repeatedPrefix(field protoreflect.FieldDescriptor) string {
@@ -561,7 +748,7 @@ func scalarOrTypeName(fd protoreflect.FileDescriptor, mapField protoreflect.Fiel
 }
 
 // shortName strips fd's package prefix from a full name. For example,
-// "ateapi.Actor.Status" -> "Actor.Status".
+// "substrate.ateapi.v1.Actor.Status" -> "Actor.Status".
 func shortName(fd protoreflect.FileDescriptor, full protoreflect.FullName) string {
 	return strings.TrimPrefix(string(full), string(fd.Package())+".")
 }
@@ -577,6 +764,116 @@ func parentFullName(d protoreflect.Descriptor) protoreflect.FullName {
 
 func comment(fd protoreflect.FileDescriptor, d protoreflect.Descriptor) string {
 	return strings.TrimSpace(fd.SourceLocations().ByDescriptor(d).LeadingComments)
+}
+
+// parseTags parses the directives in d's doc comment with codetags, as
+// validation-gen does.
+func parseTags(d protoreflect.Descriptor, comment string) ([]codetags.Tag, error) {
+	var lines []string
+	for line := range strings.SplitSeq(comment, "\n") {
+		if IsDirective(line) {
+			lines = append(lines, strings.TrimPrefix(strings.TrimSpace(line), "+"))
+		}
+	}
+	tags, err := codetags.ParseAll(lines)
+	if err != nil {
+		return nil, fmt.Errorf("while parsing the directives of %s: %w", d.FullName(), err)
+	}
+	return tags, nil
+}
+
+// PublicDoc returns the part of a doc comment meant for readers of the API:
+// the comment without its internal notes, written between "(--" and "--)",
+// and without its directive lines. Older releases (v1.0.x) also wrote
+// "+ate:preview=..." directives, so "+ate:" lines are stripped here too.
+func PublicDoc(comment string) string {
+	lines := strings.Split(internalNote.ReplaceAllString(comment, ""), "\n")
+	lines = slices.DeleteFunc(lines, func(line string) bool {
+		return IsDirective(line) || strings.HasPrefix(strings.TrimSpace(line), "+ate:")
+	})
+	lines = collapseBlankRuns(lines)
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// internalNote matches an internal note in a doc comment, which may span
+// lines. For example, "(-- The bound is a guardrail. --)".
+var internalNote = regexp.MustCompile(`(?s)\(--.*?--\)`)
+
+// Summary returns the first paragraph of comment's PublicDoc: the short
+// description shown where the whole doc doesn't fit, such as a table.
+func Summary(comment string) string {
+	lines := strings.Split(PublicDoc(comment), "\n")
+	if i := slices.IndexFunc(lines, isBlank); i >= 0 {
+		lines = lines[:i]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// IsDirective reports whether line is a validation-gen directive, e.g.
+// "+k8s:required".
+func IsDirective(line string) bool {
+	return strings.HasPrefix(strings.TrimSpace(line), "+k8s:")
+}
+
+// collapseBlankRuns replaces each run of consecutive blank lines with one.
+func collapseBlankRuns(lines []string) []string {
+	var out []string
+	for i, line := range lines {
+		if i > 0 && isBlank(line) && isBlank(lines[i-1]) {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func isBlank(line string) bool {
+	return strings.TrimSpace(line) == ""
+}
+
+// Verb is a standard method's verb, which its name starts with (style
+// guide section #3).
+type Verb string
+
+const (
+	VerbGet    Verb = "Get"
+	VerbList   Verb = "List"
+	VerbCreate Verb = "Create"
+	VerbUpdate Verb = "Update"
+	VerbDelete Verb = "Delete"
+)
+
+// StandardVerbs lists every standard verb.
+var StandardVerbs = []Verb{VerbGet, VerbList, VerbCreate, VerbUpdate, VerbDelete}
+
+// ParseStandardMethod parses methodName as a standard method on resource:
+// the verb, then one of resource's parents (none for a top-level
+// resource), then resource as ResourceNameFor names it. It returns the
+// verb and the parent ("" for a top-level resource). ok is false for a
+// custom method, and for a standard method named any other way.
+func ParseStandardMethod(methodName protoreflect.Name, resource Message) (v Verb, parent string, ok bool) {
+	parents := resource.ResourceAnnotation.Parents
+	if len(parents) == 0 {
+		parents = []string{""}
+	}
+	for _, p := range parents {
+		for _, sv := range StandardVerbs {
+			if string(methodName) == string(sv)+p+ResourceNameFor(sv, resource) {
+				return sv, p, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// ResourceNameFor is how a method with verb v names resource: by its
+// plural for List, and by its name otherwise. For example, "Actors" in
+// ListActors, but "Actor" in GetActor.
+func ResourceNameFor(v Verb, resource Message) string {
+	if v == VerbList {
+		return resource.ResourceAnnotation.Plural
+	}
+	return resource.Name
 }
 
 // Resource pairs a resource message with every method (across services)
@@ -615,11 +912,11 @@ func Resources(api *API) ([]Resource, error) {
 	for _, svc := range api.Services {
 		for _, method := range svc.Methods {
 			if method.Resource == "" {
-				return nil, fmt.Errorf("%s.%s: no resource annotation - add `option (ateapi.method).resource = \"<Resource>\";`", svc.Name, method.Name)
+				return nil, fmt.Errorf("%s.%s: no resource annotation - add `option (substrate.ateapi.v1.method).resource = \"<Resource>\";`", svc.Name, method.Name)
 			}
 			r, ok := byName[method.Resource]
 			if !ok {
-				return nil, fmt.Errorf("%s.%s: annotated resource %q is not a resource in this API - annotate its message with (ateapi.resource)", svc.Name, method.Name, method.Resource)
+				return nil, fmt.Errorf("%s.%s: annotated resource %q is not a resource in this API - annotate its message with (substrate.ateapi.v1.resource)", svc.Name, method.Name, method.Resource)
 			}
 			r.Methods = append(r.Methods, method)
 		}
@@ -628,7 +925,7 @@ func Resources(api *API) ([]Resource, error) {
 	return resources, nil
 }
 
-// validateAnnotation checks resource's (ateapi.resource) annotation: each
+// validateAnnotation checks resource's (substrate.ateapi.v1.resource) annotation: each
 // parent is GlobalParent or a resource in byName, the plural is set, and a
 // scope is set exactly when resource is top-level.
 func validateAnnotation(resource Message, byName map[string]*Resource) error {
@@ -639,12 +936,12 @@ func validateAnnotation(resource Message, byName map[string]*Resource) error {
 		}
 	}
 	if annotation.Plural == "" {
-		return fmt.Errorf("%s: resource has no plural - set `plural` in its (ateapi.resource) annotation", resource.FullName)
+		return fmt.Errorf("%s: resource has no plural - set `plural` in its (substrate.ateapi.v1.resource) annotation", resource.FullName)
 	}
-	if len(annotation.Parents) == 0 && annotation.Scope == ateapipb.Scope_SCOPE_UNSPECIFIED {
-		return fmt.Errorf("%s: top-level resource has no scope - set `scope` in its (ateapi.resource) annotation", resource.FullName)
+	if len(annotation.Parents) == 0 && annotation.Scope == ateapi.Scope_SCOPE_UNSPECIFIED {
+		return fmt.Errorf("%s: top-level resource has no scope - set `scope` in its (substrate.ateapi.v1.resource) annotation", resource.FullName)
 	}
-	if len(annotation.Parents) > 0 && annotation.Scope != ateapipb.Scope_SCOPE_UNSPECIFIED {
+	if len(annotation.Parents) > 0 && annotation.Scope != ateapi.Scope_SCOPE_UNSPECIFIED {
 		return fmt.Errorf("%s: subresource has scope %s - a subresource has its parent's scope, so leave `scope` unset", resource.FullName, annotation.Scope)
 	}
 	return nil

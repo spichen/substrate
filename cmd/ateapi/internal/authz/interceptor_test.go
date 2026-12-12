@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,11 +18,13 @@ import (
 	"context"
 	"testing"
 
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/principal"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/reflection/grpc_reflection_v1"
+	"google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
 )
 
 func setupTestAuthorizer(t *testing.T) *Authorizer {
@@ -56,7 +58,7 @@ func TestUnaryServerInterceptor_QuickRejectionAndDispatch(t *testing.T) {
 		Kind: principal.KindJWT,
 	})
 
-	interceptor := UnaryServerInterceptor(authorizer)
+	interceptor := UnaryServerInterceptor(authorizer, nil)
 
 	tests := []struct {
 		name        string
@@ -68,64 +70,64 @@ func TestUnaryServerInterceptor_QuickRejectionAndDispatch(t *testing.T) {
 	}{
 		{
 			name:        "CreateAtespace denied before handler",
-			fullMethod:  ateapipb.Control_CreateAtespace_FullMethodName,
-			req:         &ateapipb.CreateAtespaceRequest{Atespace: &ateapipb.Atespace{Metadata: &ateapipb.ResourceMetadata{Name: "team1"}}},
+			fullMethod:  ateapi.Control_CreateAtespace_FullMethodName,
+			req:         &ateapi.CreateAtespaceRequest{Atespace: &ateapi.Atespace{Metadata: &ateapi.ResourceMetadata{Name: "team1"}}},
 			ctx:         deniedCtx,
 			wantCode:    codes.PermissionDenied,
 			wantHandler: false,
 		},
 		{
 			name:        "CreateAtespace allowed",
-			fullMethod:  ateapipb.Control_CreateAtespace_FullMethodName,
-			req:         &ateapipb.CreateAtespaceRequest{Atespace: &ateapipb.Atespace{Metadata: &ateapipb.ResourceMetadata{Name: "team1"}}},
+			fullMethod:  ateapi.Control_CreateAtespace_FullMethodName,
+			req:         &ateapi.CreateAtespaceRequest{Atespace: &ateapi.Atespace{Metadata: &ateapi.ResourceMetadata{Name: "team1"}}},
 			ctx:         allowedCtx,
 			wantCode:    codes.OK,
 			wantHandler: true,
 		},
 		{
 			name:        "ListAtespaces denied before handler",
-			fullMethod:  ateapipb.Control_ListAtespaces_FullMethodName,
-			req:         &ateapipb.ListAtespacesRequest{},
+			fullMethod:  ateapi.Control_ListAtespaces_FullMethodName,
+			req:         &ateapi.ListAtespacesRequest{},
 			ctx:         deniedCtx,
 			wantCode:    codes.PermissionDenied,
 			wantHandler: false,
 		},
 		{
 			name:        "ListAtespaces allowed",
-			fullMethod:  ateapipb.Control_ListAtespaces_FullMethodName,
-			req:         &ateapipb.ListAtespacesRequest{},
+			fullMethod:  ateapi.Control_ListAtespaces_FullMethodName,
+			req:         &ateapi.ListAtespacesRequest{},
 			ctx:         allowedCtx,
 			wantCode:    codes.OK,
 			wantHandler: true,
 		},
 		{
 			name:        "GetAtespace denied before handler",
-			fullMethod:  ateapipb.Control_GetAtespace_FullMethodName,
-			req:         &ateapipb.GetAtespaceRequest{Atespace: &ateapipb.ObjectRef{Name: "team1"}},
+			fullMethod:  ateapi.Control_GetAtespace_FullMethodName,
+			req:         &ateapi.GetAtespaceRequest{Atespace: &ateapi.ObjectRef{Name: "team1"}},
 			ctx:         deniedCtx,
 			wantCode:    codes.PermissionDenied,
 			wantHandler: false,
 		},
 		{
 			name:        "GetAtespace allowed",
-			fullMethod:  ateapipb.Control_GetAtespace_FullMethodName,
-			req:         &ateapipb.GetAtespaceRequest{Atespace: &ateapipb.ObjectRef{Name: "team1"}},
+			fullMethod:  ateapi.Control_GetAtespace_FullMethodName,
+			req:         &ateapi.GetAtespaceRequest{Atespace: &ateapi.ObjectRef{Name: "team1"}},
 			ctx:         allowedCtx,
 			wantCode:    codes.OK,
 			wantHandler: true,
 		},
 		{
 			name:        "DeleteAtespace denied before handler",
-			fullMethod:  ateapipb.Control_DeleteAtespace_FullMethodName,
-			req:         &ateapipb.DeleteAtespaceRequest{Atespace: &ateapipb.ObjectRef{Name: "team1"}},
+			fullMethod:  ateapi.Control_DeleteAtespace_FullMethodName,
+			req:         &ateapi.DeleteAtespaceRequest{Atespace: &ateapi.ObjectRef{Name: "team1"}},
 			ctx:         deniedCtx,
 			wantCode:    codes.PermissionDenied,
 			wantHandler: false,
 		},
 		{
 			name:        "DeleteAtespace allowed",
-			fullMethod:  ateapipb.Control_DeleteAtespace_FullMethodName,
-			req:         &ateapipb.DeleteAtespaceRequest{Atespace: &ateapipb.ObjectRef{Name: "team1"}},
+			fullMethod:  ateapi.Control_DeleteAtespace_FullMethodName,
+			req:         &ateapi.DeleteAtespaceRequest{Atespace: &ateapi.ObjectRef{Name: "team1"}},
 			ctx:         allowedCtx,
 			wantCode:    codes.OK,
 			wantHandler: true,
@@ -151,11 +153,11 @@ func TestUnaryServerInterceptor_QuickRejectionAndDispatch(t *testing.T) {
 
 func TestUnaryServerInterceptor_MalformedRequestRequiresPrincipalThenFailsClosed(t *testing.T) {
 	authorizer := setupTestAuthorizer(t)
-	interceptor := UnaryServerInterceptor(authorizer)
+	interceptor := UnaryServerInterceptor(authorizer, nil)
 
 	// 1. Unauthenticated caller with empty atespace name -> Unauthenticated
-	_, err := interceptor(context.Background(), &ateapipb.GetAtespaceRequest{}, &grpc.UnaryServerInfo{
-		FullMethod: ateapipb.Control_GetAtespace_FullMethodName,
+	_, err := interceptor(context.Background(), &ateapi.GetAtespaceRequest{}, &grpc.UnaryServerInfo{
+		FullMethod: ateapi.Control_GetAtespace_FullMethodName,
 	}, func(ctx context.Context, req any) (any, error) {
 		t.Fatal("handler must not be invoked for unauthenticated request")
 		return nil, nil
@@ -171,8 +173,8 @@ func TestUnaryServerInterceptor_MalformedRequestRequiresPrincipalThenFailsClosed
 		Kind: principal.KindJWT,
 	})
 	for _, name := range []string{"", "team\n1"} {
-		_, err = interceptor(authCtx, &ateapipb.GetAtespaceRequest{Atespace: &ateapipb.ObjectRef{Name: name}}, &grpc.UnaryServerInfo{
-			FullMethod: ateapipb.Control_GetAtespace_FullMethodName,
+		_, err = interceptor(authCtx, &ateapi.GetAtespaceRequest{Atespace: &ateapi.ObjectRef{Name: name}}, &grpc.UnaryServerInfo{
+			FullMethod: ateapi.Control_GetAtespace_FullMethodName,
 		}, func(ctx context.Context, req any) (any, error) {
 			t.Fatalf("handler must not be invoked for atespace name %q", name)
 			return nil, nil
@@ -184,7 +186,7 @@ func TestUnaryServerInterceptor_MalformedRequestRequiresPrincipalThenFailsClosed
 
 	// 3. Unexpected request type for a registered RPC -> fails closed with codes.Internal without calling handler
 	_, err = interceptor(authCtx, "wrong-type", &grpc.UnaryServerInfo{
-		FullMethod: ateapipb.Control_GetAtespace_FullMethodName,
+		FullMethod: ateapi.Control_GetAtespace_FullMethodName,
 	}, func(ctx context.Context, req any) (any, error) {
 		t.Fatal("handler must not be invoked when request type assertion fails")
 		return nil, nil
@@ -198,7 +200,7 @@ func TestUnaryServerInterceptor_MalformedRequestRequiresPrincipalThenFailsClosed
 // An RPC with no rule is denied, and an RPC its handler authorizes passes
 // through. Neither reaches OpenFGA, so the authorizer is nil.
 func TestUnaryServerInterceptor_UnregisteredAndHandlerAuthorizedRPCs(t *testing.T) {
-	const unregistered = "/ateapi.Control/NotARealMethod"
+	const unregistered = "/substrate.ateapi.v1.Control/NotARealMethod"
 	aliceCtx := principal.InjectContext(context.Background(), principal.PrincipalInfo{
 		ID:   "alice@example.com",
 		Kind: principal.KindJWT,
@@ -212,18 +214,49 @@ func TestUnaryServerInterceptor_UnregisteredAndHandlerAuthorizedRPCs(t *testing.
 	}{
 		{"unregistered RPC is denied", aliceCtx, unregistered, codes.PermissionDenied},
 		{"unregistered RPC is denied without a principal", context.Background(), unregistered, codes.PermissionDenied},
-		{"RegisterWorker passes", context.Background(), ateapipb.WorkerService_RegisterWorker_FullMethodName, codes.OK},
-		{"RequestActorSuspend passes", context.Background(), ateapipb.WorkerService_RequestActorSuspend_FullMethodName, codes.OK},
-		{"MintWorkerActorCertificate passes", context.Background(), ateapipb.WorkerService_MintWorkerActorCertificate_FullMethodName, codes.OK},
-		{"MintWorkerActorJwt passes", context.Background(), ateapipb.WorkerService_MintWorkerActorJwt_FullMethodName, codes.OK},
+		{"RegisterWorker passes", context.Background(), ateapi.WorkerService_RegisterWorker_FullMethodName, codes.OK},
+		{"RequestActorSuspend passes", context.Background(), ateapi.WorkerService_RequestActorSuspend_FullMethodName, codes.OK},
+		{"MintWorkerActorCertificate passes", context.Background(), ateapi.WorkerService_MintWorkerActorCertificate_FullMethodName, codes.OK},
+		{"MintWorkerActorJwt passes", context.Background(), ateapi.WorkerService_MintWorkerActorJwt_FullMethodName, codes.OK},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			interceptor := UnaryServerInterceptor(nil)
+			interceptor := UnaryServerInterceptor(nil, nil)
 			handlerCalled := false
 			_, err := interceptor(tc.ctx, struct{}{}, &grpc.UnaryServerInfo{FullMethod: tc.fullMethod}, func(context.Context, any) (any, error) {
 				handlerCalled = true
 				return "ok", nil
+			})
+			if apierror.Code(err) != tc.wantCode {
+				t.Fatalf("apierror.Code(err) = %v, want %v (err: %v)", apierror.Code(err), tc.wantCode, err)
+			}
+			if wantHandler := tc.wantCode == codes.OK; handlerCalled != wantHandler {
+				t.Fatalf("handlerCalled = %v, want %v", handlerCalled, wantHandler)
+			}
+		})
+	}
+}
+
+// Reflection streams pass through; any other stream is denied before its
+// handler runs.
+func TestStreamServerInterceptor(t *testing.T) {
+	tests := []struct {
+		name       string
+		fullMethod string
+		wantCode   codes.Code
+	}{
+		{"reflection v1 passes", grpc_reflection_v1.ServerReflection_ServerReflectionInfo_FullMethodName, codes.OK},
+		{"reflection v1alpha passes", grpc_reflection_v1alpha.ServerReflection_ServerReflectionInfo_FullMethodName, codes.OK},
+		{"unregistered stream is denied", "/substrate.ateapi.v1.Control/NotARealMethod", codes.PermissionDenied},
+		{"unary RPC called as a stream is denied", ateapi.Control_ListAtespaces_FullMethodName, codes.PermissionDenied},
+		{"handler-authorized RPC called as a stream is denied", ateapi.WorkerService_RegisterWorker_FullMethodName, codes.PermissionDenied},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			handlerCalled := false
+			err := StreamServerInterceptor()(nil, nil, &grpc.StreamServerInfo{FullMethod: tc.fullMethod}, func(any, grpc.ServerStream) error {
+				handlerCalled = true
+				return nil
 			})
 			if apierror.Code(err) != tc.wantCode {
 				t.Fatalf("apierror.Code(err) = %v, want %v (err: %v)", apierror.Code(err), tc.wantCode, err)
@@ -268,35 +301,35 @@ func TestUnaryServerInterceptor_ActorAndTemplateChecks(t *testing.T) {
 		fullMethod string
 		req        any
 	}
-	local := &ateapipb.ObjectRef{Atespace: "team-a", Name: "tmpl"}
-	shared := &ateapipb.ObjectRef{Atespace: "shared", Name: "tmpl"}
-	actor := &ateapipb.ObjectRef{Atespace: "team-a", Name: "runner"}
-	actorWithTemplate := func(template *ateapipb.ObjectRef) *ateapipb.Actor {
-		return &ateapipb.Actor{
-			Metadata:      &ateapipb.ResourceMetadata{Atespace: actor.GetAtespace(), Name: actor.GetName()},
+	local := &ateapi.ObjectRef{Atespace: "team-a", Name: "tmpl"}
+	shared := &ateapi.ObjectRef{Atespace: "shared", Name: "tmpl"}
+	actor := &ateapi.ObjectRef{Atespace: "team-a", Name: "runner"}
+	actorWithTemplate := func(template *ateapi.ObjectRef) *ateapi.Actor {
+		return &ateapi.Actor{
+			Metadata:      &ateapi.ResourceMetadata{Atespace: actor.GetAtespace(), Name: actor.GetName()},
 			ActorTemplate: template,
 		}
 	}
-	createActor := func(template *ateapipb.ObjectRef) rpcCall {
-		return rpcCall{ateapipb.Control_CreateActor_FullMethodName, &ateapipb.CreateActorRequest{Actor: actorWithTemplate(template)}}
+	createActor := func(template *ateapi.ObjectRef) rpcCall {
+		return rpcCall{ateapi.Control_CreateActor_FullMethodName, &ateapi.CreateActorRequest{Actor: actorWithTemplate(template)}}
 	}
-	updateActor := func(template *ateapipb.ObjectRef) rpcCall {
-		return rpcCall{ateapipb.Control_UpdateActor_FullMethodName, &ateapipb.UpdateActorRequest{Actor: actorWithTemplate(template)}}
+	updateActor := func(template *ateapi.ObjectRef) rpcCall {
+		return rpcCall{ateapi.Control_UpdateActor_FullMethodName, &ateapi.UpdateActorRequest{Actor: actorWithTemplate(template)}}
 	}
-	getActor := rpcCall{ateapipb.Control_GetActor_FullMethodName, &ateapipb.GetActorRequest{Actor: actor}}
-	deleteActor := rpcCall{ateapipb.Control_DeleteActor_FullMethodName, &ateapipb.DeleteActorRequest{Actor: actor}}
+	getActor := rpcCall{ateapi.Control_GetActor_FullMethodName, &ateapi.GetActorRequest{Actor: actor}}
+	deleteActor := rpcCall{ateapi.Control_DeleteActor_FullMethodName, &ateapi.DeleteActorRequest{Actor: actor}}
 	listActors := func(atespace string) rpcCall {
-		return rpcCall{ateapipb.Control_ListActors_FullMethodName, &ateapipb.ListActorsRequest{Atespace: atespace}}
+		return rpcCall{ateapi.Control_ListActors_FullMethodName, &ateapi.ListActorsRequest{Atespace: atespace}}
 	}
-	createTemplate := rpcCall{ateapipb.Control_CreateActorTemplate_FullMethodName, &ateapipb.CreateActorTemplateRequest{
-		ActorTemplate: &ateapipb.ActorTemplate{Metadata: &ateapipb.ResourceMetadata{Atespace: local.GetAtespace(), Name: local.GetName()}},
+	createTemplate := rpcCall{ateapi.Control_CreateActorTemplate_FullMethodName, &ateapi.CreateActorTemplateRequest{
+		ActorTemplate: &ateapi.ActorTemplate{Metadata: &ateapi.ResourceMetadata{Atespace: local.GetAtespace(), Name: local.GetName()}},
 	}}
-	getTemplate := func(template *ateapipb.ObjectRef) rpcCall {
-		return rpcCall{ateapipb.Control_GetActorTemplate_FullMethodName, &ateapipb.GetActorTemplateRequest{ActorTemplate: template}}
+	getTemplate := func(template *ateapi.ObjectRef) rpcCall {
+		return rpcCall{ateapi.Control_GetActorTemplate_FullMethodName, &ateapi.GetActorTemplateRequest{ActorTemplate: template}}
 	}
-	deleteTemplate := rpcCall{ateapipb.Control_DeleteActorTemplate_FullMethodName, &ateapipb.DeleteActorTemplateRequest{ActorTemplate: local}}
+	deleteTemplate := rpcCall{ateapi.Control_DeleteActorTemplate_FullMethodName, &ateapi.DeleteActorTemplateRequest{ActorTemplate: local}}
 	listTemplates := func(atespace string) rpcCall {
-		return rpcCall{ateapipb.Control_ListActorTemplates_FullMethodName, &ateapipb.ListActorTemplatesRequest{Atespace: atespace}}
+		return rpcCall{ateapi.Control_ListActorTemplates_FullMethodName, &ateapi.ListActorTemplatesRequest{Atespace: atespace}}
 	}
 
 	tests := []struct {
@@ -364,7 +397,7 @@ func TestUnaryServerInterceptor_ActorAndTemplateChecks(t *testing.T) {
 		{"global viewer cannot delete template", "global-viewer", deleteTemplate, codes.PermissionDenied},
 	}
 
-	interceptor := UnaryServerInterceptor(authorizer)
+	interceptor := UnaryServerInterceptor(authorizer, nil)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			userCtx := principal.InjectContext(ctx, principal.PrincipalInfo{ID: tc.user, Kind: principal.KindJWT})
@@ -413,51 +446,55 @@ func TestUnaryServerInterceptor_LifecycleEgressWorkerAndTagChecks(t *testing.T) 
 		fullMethod string
 		req        any
 	}
-	actor := &ateapipb.ObjectRef{Atespace: "team-a", Name: "runner"}
-	worker := &ateapipb.ObjectRef{Name: "w-1"}
-	resume := rpcCall{ateapipb.Control_ResumeActor_FullMethodName, &ateapipb.ResumeActorRequest{Actor: actor}}
-	suspend := rpcCall{ateapipb.Control_SuspendActor_FullMethodName, &ateapipb.SuspendActorRequest{Actor: actor}}
-	revert := rpcCall{ateapipb.Control_RevertActor_FullMethodName, &ateapipb.RevertActorRequest{Actor: actor}}
-	getEgress := rpcCall{ateapipb.Control_GetActorEgressPolicy_FullMethodName, &ateapipb.GetActorEgressPolicyRequest{Actor: actor}}
-	createEgress := rpcCall{ateapipb.Control_CreateActorEgressPolicy_FullMethodName, &ateapipb.CreateActorEgressPolicyRequest{Actor: actor}}
-	updateEgress := rpcCall{ateapipb.Control_UpdateActorEgressPolicy_FullMethodName, &ateapipb.UpdateActorEgressPolicyRequest{Actor: actor}}
-	deleteEgress := rpcCall{ateapipb.Control_DeleteActorEgressPolicy_FullMethodName, &ateapipb.DeleteActorEgressPolicyRequest{Actor: actor}}
-	createWorker := rpcCall{ateapipb.Control_CreateWorker_FullMethodName, &ateapipb.CreateWorkerRequest{}}
-	listWorkers := rpcCall{ateapipb.Control_ListWorkers_FullMethodName, &ateapipb.ListWorkersRequest{}}
-	getWorker := rpcCall{ateapipb.Control_GetWorker_FullMethodName, &ateapipb.GetWorkerRequest{Worker: worker}}
-	updateWorker := rpcCall{ateapipb.Control_UpdateWorker_FullMethodName, &ateapipb.UpdateWorkerRequest{Worker: &ateapipb.Worker{
-		Metadata: &ateapipb.ResourceMetadata{Name: worker.GetName()},
+	actor := &ateapi.ObjectRef{Atespace: "team-a", Name: "runner"}
+	worker := &ateapi.ObjectRef{Name: "w-1"}
+	resume := rpcCall{ateapi.Control_ResumeActor_FullMethodName, &ateapi.ResumeActorRequest{Actor: actor}}
+	suspend := rpcCall{ateapi.Control_SuspendActor_FullMethodName, &ateapi.SuspendActorRequest{Actor: actor}}
+	revert := rpcCall{ateapi.Control_RevertActor_FullMethodName, &ateapi.RevertActorRequest{Actor: actor}}
+	getEgress := rpcCall{ateapi.Control_GetActorEgressPolicy_FullMethodName, &ateapi.GetActorEgressPolicyRequest{Actor: actor}}
+	createEgress := rpcCall{ateapi.Control_CreateActorEgressPolicy_FullMethodName, &ateapi.CreateActorEgressPolicyRequest{Actor: actor}}
+	updateEgress := rpcCall{ateapi.Control_UpdateActorEgressPolicy_FullMethodName, &ateapi.UpdateActorEgressPolicyRequest{Actor: actor}}
+	deleteEgress := rpcCall{ateapi.Control_DeleteActorEgressPolicy_FullMethodName, &ateapi.DeleteActorEgressPolicyRequest{Actor: actor}}
+	createWorker := rpcCall{ateapi.Control_CreateWorker_FullMethodName, &ateapi.CreateWorkerRequest{}}
+	listWorkers := rpcCall{ateapi.Control_ListWorkers_FullMethodName, &ateapi.ListWorkersRequest{}}
+	getWorker := rpcCall{ateapi.Control_GetWorker_FullMethodName, &ateapi.GetWorkerRequest{Worker: worker}}
+	updateWorker := rpcCall{ateapi.Control_UpdateWorker_FullMethodName, &ateapi.UpdateWorkerRequest{Worker: &ateapi.Worker{
+		Metadata: &ateapi.ResourceMetadata{Name: worker.GetName()},
 	}}}
-	deleteWorker := rpcCall{ateapipb.Control_DeleteWorker_FullMethodName, &ateapipb.DeleteWorkerRequest{Worker: worker}}
-	drainWorker := rpcCall{ateapipb.Control_DrainWorker_FullMethodName, &ateapipb.DrainWorkerRequest{Worker: worker}}
-	markAvailable := rpcCall{ateapipb.Control_MarkWorkerAvailable_FullMethodName, &ateapipb.MarkWorkerAvailableRequest{Worker: worker}}
-	markUnavailable := rpcCall{ateapipb.Control_MarkWorkerUnavailable_FullMethodName, &ateapipb.MarkWorkerUnavailableRequest{Worker: worker}}
-	listAssignments := rpcCall{ateapipb.Control_ListWorkerActorAssignments_FullMethodName, &ateapipb.ListWorkerActorAssignmentsRequest{Worker: worker}}
-	tag := &ateapipb.ObjectRef{Atespace: "team-a", Name: "v1"}
-	createTag := rpcCall{ateapipb.Control_CreateTag_FullMethodName, &ateapipb.CreateTagRequest{Tag: &ateapipb.Tag{
-		Metadata:    &ateapipb.ResourceMetadata{Atespace: "team-a", Name: "v1"},
+	deleteWorker := rpcCall{ateapi.Control_DeleteWorker_FullMethodName, &ateapi.DeleteWorkerRequest{Worker: worker}}
+	drainWorker := rpcCall{ateapi.Control_DrainWorker_FullMethodName, &ateapi.DrainWorkerRequest{Worker: worker}}
+	markAvailable := rpcCall{ateapi.Control_MarkWorkerAvailable_FullMethodName, &ateapi.MarkWorkerAvailableRequest{Worker: worker}}
+	markUnavailable := rpcCall{ateapi.Control_MarkWorkerUnavailable_FullMethodName, &ateapi.MarkWorkerUnavailableRequest{Worker: worker}}
+	listAssignments := rpcCall{ateapi.Control_ListWorkerActorAssignments_FullMethodName, &ateapi.ListWorkerActorAssignmentsRequest{Worker: worker}}
+	tag := &ateapi.ObjectRef{Atespace: "team-a", Name: "v1"}
+	createTag := rpcCall{ateapi.Control_CreateTag_FullMethodName, &ateapi.CreateTagRequest{Tag: &ateapi.Tag{
+		Metadata:    &ateapi.ResourceMetadata{Atespace: "team-a", Name: "v1"},
 		SourceActor: actor,
 	}}}
 	// A tag in team-b of an actor in team-a.
-	createCrossTag := rpcCall{ateapipb.Control_CreateTag_FullMethodName, &ateapipb.CreateTagRequest{Tag: &ateapipb.Tag{
-		Metadata:    &ateapipb.ResourceMetadata{Atespace: "team-b", Name: "v1"},
+	createCrossTag := rpcCall{ateapi.Control_CreateTag_FullMethodName, &ateapi.CreateTagRequest{Tag: &ateapi.Tag{
+		Metadata:    &ateapi.ResourceMetadata{Atespace: "team-b", Name: "v1"},
 		SourceActor: actor,
 	}}}
-	getTag := rpcCall{ateapipb.Control_GetTag_FullMethodName, &ateapipb.GetTagRequest{Tag: tag}}
-	listTags := rpcCall{ateapipb.Control_ListTags_FullMethodName, &ateapipb.ListTagsRequest{Atespace: "team-a"}}
-	listAllTags := rpcCall{ateapipb.Control_ListTags_FullMethodName, &ateapipb.ListTagsRequest{}}
-	updateTag := rpcCall{ateapipb.Control_UpdateTag_FullMethodName, &ateapipb.UpdateTagRequest{Tag: &ateapipb.Tag{
-		Metadata: &ateapipb.ResourceMetadata{Atespace: "team-a", Name: "v1"},
+	getTag := rpcCall{ateapi.Control_GetTag_FullMethodName, &ateapi.GetTagRequest{Tag: tag}}
+	listTags := rpcCall{ateapi.Control_ListTags_FullMethodName, &ateapi.ListTagsRequest{Atespace: "team-a"}}
+	listAllTags := rpcCall{ateapi.Control_ListTags_FullMethodName, &ateapi.ListTagsRequest{}}
+	updateTag := rpcCall{ateapi.Control_UpdateTag_FullMethodName, &ateapi.UpdateTagRequest{Tag: &ateapi.Tag{
+		Metadata: &ateapi.ResourceMetadata{Atespace: "team-a", Name: "v1"},
 	}}}
-	deleteTag := rpcCall{ateapipb.Control_DeleteTag_FullMethodName, &ateapipb.DeleteTagRequest{Tag: tag}}
-	mintJWT := rpcCall{ateapipb.Control_MintActorJwt_FullMethodName, &ateapipb.MintActorJwtRequest{Actor: actor}}
-	mintCert := rpcCall{ateapipb.Control_MintActorCertificate_FullMethodName, &ateapipb.MintActorCertificateRequest{Actor: actor}}
+	deleteTag := rpcCall{ateapi.Control_DeleteTag_FullMethodName, &ateapi.DeleteTagRequest{Tag: tag}}
+	externalVolume := &ateapi.ObjectRef{Atespace: "team-a", Name: "ctx"}
+	getExternalVolume := rpcCall{ateapi.Control_GetExternalVolume_FullMethodName, &ateapi.GetExternalVolumeRequest{ExternalVolume: externalVolume}}
+	listExternalVolumes := rpcCall{ateapi.Control_ListExternalVolumes_FullMethodName, &ateapi.ListExternalVolumesRequest{Atespace: "team-a"}}
+	listAllExternalVolumes := rpcCall{ateapi.Control_ListExternalVolumes_FullMethodName, &ateapi.ListExternalVolumesRequest{}}
+	mintJWT := rpcCall{ateapi.Control_MintActorJwt_FullMethodName, &ateapi.MintActorJwtRequest{Actor: actor}}
+	mintCert := rpcCall{ateapi.Control_MintActorCertificate_FullMethodName, &ateapi.MintActorCertificateRequest{Actor: actor}}
 	// cloneTag creates an actor in atespace from team-a's tag v1, with a
 	// template in that same atespace so only the tag check can differ.
-	cloneTag := func(atespace string, sourceTag *ateapipb.ObjectRef) rpcCall {
-		return rpcCall{ateapipb.Control_CreateActor_FullMethodName, &ateapipb.CreateActorRequest{Actor: &ateapipb.Actor{
-			Metadata:      &ateapipb.ResourceMetadata{Atespace: atespace, Name: "clone"},
-			ActorTemplate: &ateapipb.ObjectRef{Atespace: atespace, Name: "tmpl"},
+	cloneTag := func(atespace string, sourceTag *ateapi.ObjectRef) rpcCall {
+		return rpcCall{ateapi.Control_CreateActor_FullMethodName, &ateapi.CreateActorRequest{Actor: &ateapi.Actor{
+			Metadata:      &ateapi.ResourceMetadata{Atespace: atespace, Name: "clone"},
+			ActorTemplate: &ateapi.ObjectRef{Atespace: atespace, Name: "tmpl"},
 			SourceTag:     sourceTag,
 		}}}
 	}
@@ -553,10 +590,20 @@ func TestUnaryServerInterceptor_LifecycleEgressWorkerAndTagChecks(t *testing.T) 
 		// Only the egress gateway mints actor credentials; not even owners.
 		{"editor cannot mint actor JWT", "editor", mintJWT, codes.PermissionDenied},
 		{"global owner cannot mint actor JWT", "global-owner", mintJWT, codes.PermissionDenied},
+		{"bootstrap owner cannot mint actor JWT", "bootstrap-owner", mintJWT, codes.PermissionDenied},
 		{"bootstrap owner cannot mint actor certificate", "bootstrap-owner", mintCert, codes.PermissionDenied},
+
+		// External volumes: viewers read within the owning atespace.
+		{"viewer gets external volume", "viewer", getExternalVolume, codes.OK},
+		{"global viewer gets external volume", "global-viewer", getExternalVolume, codes.OK},
+		{"outsider cannot get external volume", "outsider", getExternalVolume, codes.PermissionDenied},
+		{"viewer lists external volumes", "viewer", listExternalVolumes, codes.OK},
+		{"outsider cannot list external volumes", "outsider", listExternalVolumes, codes.PermissionDenied},
+		{"global viewer lists all external volumes", "global-viewer", listAllExternalVolumes, codes.OK},
+		{"atespace editor cannot list all external volumes", "editor", listAllExternalVolumes, codes.PermissionDenied},
 	}
 
-	interceptor := UnaryServerInterceptor(authorizer)
+	interceptor := UnaryServerInterceptor(authorizer, nil)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			userCtx := principal.InjectContext(ctx, principal.PrincipalInfo{ID: tc.user, Kind: principal.KindJWT})
@@ -593,9 +640,8 @@ func TestUnaryServerInterceptor_SystemPrincipals(t *testing.T) {
 	)
 	authorizer, _, err := New(ctx, pool, fgaServer, nil, SystemPrincipals{
 		ControllerSPIFFEID:       controllerID,
-		EgressGatewaySPIFFEID:    egressID,
-		IngressRouterSPIFFEID:    routerID,
-		AteletSPIFFEID:           ateletID,
+		EgressGatewaySPIFFEIDs:   []string{egressID},
+		IngressRouterSPIFFEIDs:   []string{routerID},
 		APIServerSidecarSPIFFEID: pluginID,
 	})
 	if err != nil {
@@ -606,29 +652,29 @@ func TestUnaryServerInterceptor_SystemPrincipals(t *testing.T) {
 		fullMethod string
 		req        any
 	}
-	actor := &ateapipb.ObjectRef{Atespace: "team-a", Name: "runner"}
-	worker := &ateapipb.ObjectRef{Name: "w-1"}
-	getActor := rpcCall{ateapipb.Control_GetActor_FullMethodName, &ateapipb.GetActorRequest{Actor: actor}}
-	deleteActor := rpcCall{ateapipb.Control_DeleteActor_FullMethodName, &ateapipb.DeleteActorRequest{Actor: actor}}
-	listAllActors := rpcCall{ateapipb.Control_ListActors_FullMethodName, &ateapipb.ListActorsRequest{}}
-	listAtespaces := rpcCall{ateapipb.Control_ListAtespaces_FullMethodName, &ateapipb.ListAtespacesRequest{}}
-	resume := rpcCall{ateapipb.Control_ResumeActor_FullMethodName, &ateapipb.ResumeActorRequest{Actor: actor}}
-	suspend := rpcCall{ateapipb.Control_SuspendActor_FullMethodName, &ateapipb.SuspendActorRequest{Actor: actor}}
-	getEgress := rpcCall{ateapipb.Control_GetActorEgressPolicy_FullMethodName, &ateapipb.GetActorEgressPolicyRequest{Actor: actor}}
-	updateEgress := rpcCall{ateapipb.Control_UpdateActorEgressPolicy_FullMethodName, &ateapipb.UpdateActorEgressPolicyRequest{Actor: actor}}
-	createWorker := rpcCall{ateapipb.Control_CreateWorker_FullMethodName, &ateapipb.CreateWorkerRequest{}}
-	listWorkers := rpcCall{ateapipb.Control_ListWorkers_FullMethodName, &ateapipb.ListWorkersRequest{}}
-	getWorker := rpcCall{ateapipb.Control_GetWorker_FullMethodName, &ateapipb.GetWorkerRequest{Worker: worker}}
-	updateWorker := rpcCall{ateapipb.Control_UpdateWorker_FullMethodName, &ateapipb.UpdateWorkerRequest{Worker: &ateapipb.Worker{
-		Metadata: &ateapipb.ResourceMetadata{Name: worker.GetName()},
+	actor := &ateapi.ObjectRef{Atespace: "team-a", Name: "runner"}
+	worker := &ateapi.ObjectRef{Name: "w-1"}
+	getActor := rpcCall{ateapi.Control_GetActor_FullMethodName, &ateapi.GetActorRequest{Actor: actor}}
+	deleteActor := rpcCall{ateapi.Control_DeleteActor_FullMethodName, &ateapi.DeleteActorRequest{Actor: actor}}
+	listAllActors := rpcCall{ateapi.Control_ListActors_FullMethodName, &ateapi.ListActorsRequest{}}
+	listAtespaces := rpcCall{ateapi.Control_ListAtespaces_FullMethodName, &ateapi.ListAtespacesRequest{}}
+	resume := rpcCall{ateapi.Control_ResumeActor_FullMethodName, &ateapi.ResumeActorRequest{Actor: actor}}
+	suspend := rpcCall{ateapi.Control_SuspendActor_FullMethodName, &ateapi.SuspendActorRequest{Actor: actor}}
+	getEgress := rpcCall{ateapi.Control_GetActorEgressPolicy_FullMethodName, &ateapi.GetActorEgressPolicyRequest{Actor: actor}}
+	updateEgress := rpcCall{ateapi.Control_UpdateActorEgressPolicy_FullMethodName, &ateapi.UpdateActorEgressPolicyRequest{Actor: actor}}
+	createWorker := rpcCall{ateapi.Control_CreateWorker_FullMethodName, &ateapi.CreateWorkerRequest{}}
+	listWorkers := rpcCall{ateapi.Control_ListWorkers_FullMethodName, &ateapi.ListWorkersRequest{}}
+	getWorker := rpcCall{ateapi.Control_GetWorker_FullMethodName, &ateapi.GetWorkerRequest{Worker: worker}}
+	updateWorker := rpcCall{ateapi.Control_UpdateWorker_FullMethodName, &ateapi.UpdateWorkerRequest{Worker: &ateapi.Worker{
+		Metadata: &ateapi.ResourceMetadata{Name: worker.GetName()},
 	}}}
-	deleteWorker := rpcCall{ateapipb.Control_DeleteWorker_FullMethodName, &ateapipb.DeleteWorkerRequest{Worker: worker}}
-	drainWorker := rpcCall{ateapipb.Control_DrainWorker_FullMethodName, &ateapipb.DrainWorkerRequest{Worker: worker}}
-	markAvailable := rpcCall{ateapipb.Control_MarkWorkerAvailable_FullMethodName, &ateapipb.MarkWorkerAvailableRequest{Worker: worker}}
-	markUnavailable := rpcCall{ateapipb.Control_MarkWorkerUnavailable_FullMethodName, &ateapipb.MarkWorkerUnavailableRequest{Worker: worker}}
-	listAssignments := rpcCall{ateapipb.Control_ListWorkerActorAssignments_FullMethodName, &ateapipb.ListWorkerActorAssignmentsRequest{Worker: worker}}
-	mintJWT := rpcCall{ateapipb.Control_MintActorJwt_FullMethodName, &ateapipb.MintActorJwtRequest{Actor: actor}}
-	mintCert := rpcCall{ateapipb.Control_MintActorCertificate_FullMethodName, &ateapipb.MintActorCertificateRequest{Actor: actor}}
+	deleteWorker := rpcCall{ateapi.Control_DeleteWorker_FullMethodName, &ateapi.DeleteWorkerRequest{Worker: worker}}
+	drainWorker := rpcCall{ateapi.Control_DrainWorker_FullMethodName, &ateapi.DrainWorkerRequest{Worker: worker}}
+	markAvailable := rpcCall{ateapi.Control_MarkWorkerAvailable_FullMethodName, &ateapi.MarkWorkerAvailableRequest{Worker: worker}}
+	markUnavailable := rpcCall{ateapi.Control_MarkWorkerUnavailable_FullMethodName, &ateapi.MarkWorkerUnavailableRequest{Worker: worker}}
+	listAssignments := rpcCall{ateapi.Control_ListWorkerActorAssignments_FullMethodName, &ateapi.ListWorkerActorAssignmentsRequest{Worker: worker}}
+	mintJWT := rpcCall{ateapi.Control_MintActorJwt_FullMethodName, &ateapi.MintActorJwtRequest{Actor: actor}}
+	mintCert := rpcCall{ateapi.Control_MintActorCertificate_FullMethodName, &ateapi.MintActorCertificateRequest{Actor: actor}}
 
 	mtls := func(id string) principal.PrincipalInfo {
 		return principal.PrincipalInfo{ID: id, Kind: principal.KindMTLS}
@@ -678,11 +724,10 @@ func TestUnaryServerInterceptor_SystemPrincipals(t *testing.T) {
 		{"ingress router cannot get egress policy", mtls(routerID), getEgress, codes.PermissionDenied},
 		{"ingress router cannot create worker", mtls(routerID), createWorker, codes.PermissionDenied},
 		{"ingress router cannot mint actor JWT", mtls(routerID), mintJWT, codes.PermissionDenied},
+		{"controller cannot mint actor JWT", mtls(controllerID), mintJWT, codes.PermissionDenied},
 		{"controller cannot mint actor certificate", mtls(controllerID), mintCert, codes.PermissionDenied},
 
-		// atelet reads egress policies for the worker that enforces them, and
-		// nothing else.
-		{"atelet gets egress policy", mtls(ateletID), getEgress, codes.OK},
+		{"atelet cannot get egress policy through OpenFGA", mtls(ateletID), getEgress, codes.PermissionDenied},
 		{"atelet cannot update egress policy", mtls(ateletID), updateEgress, codes.PermissionDenied},
 		{"atelet cannot get actor", mtls(ateletID), getActor, codes.PermissionDenied},
 		{"atelet cannot list actors", mtls(ateletID), listAllActors, codes.PermissionDenied},
@@ -712,7 +757,7 @@ func TestUnaryServerInterceptor_SystemPrincipals(t *testing.T) {
 		{"other mTLS identity cannot create worker", mtls(otherID), createWorker, codes.PermissionDenied},
 	}
 
-	interceptor := UnaryServerInterceptor(authorizer)
+	interceptor := UnaryServerInterceptor(authorizer, nil)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			userCtx := principal.InjectContext(ctx, tc.principal)

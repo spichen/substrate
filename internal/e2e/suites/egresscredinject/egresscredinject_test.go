@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,14 +17,16 @@
 // gateway's MITM leg resolve the credential through the
 // k8s-credential-provider and replace the actor's placeholder header with it
 // before re-originating upstream. The same rule also injects an actor JWT
-// minted by ateapi. See TestActorEgressCredentialInjection for the proof
-// structure and how to run this locally.
+// minted by ateapi, and another origin's rules inject a token the gateway
+// gets by RFC 8693 token exchange. See TestActorEgressCredentialInjection for
+// the proof structure and how to run this locally.
 package egresscredinject
 
 import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -33,10 +35,10 @@ import (
 	"testing"
 	"time"
 
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/actoridjwt"
 	"go.ate.dev/substrate/internal/e2e"
 	"go.ate.dev/substrate/internal/resources"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -55,11 +57,35 @@ var echoServer = e2e.ServiceDNSTLS(e2e.ServerPod{
 	Args:       []string{"http"},
 })
 
+// stsServer is a fake RFC 8693 token endpoint, testserver's POST /token, whose
+// /echoheaders also shows what the gateway injected. Its https and http rules
+// exchange actor JWTs at its /token.
+var stsServer = e2e.ServiceDNSTLS(e2e.ServerPod{
+	Name:       "sts",
+	ImportPath: "go.ate.dev/substrate/internal/e2e/fixtures/testserver",
+	Args:       []string{"http"},
+})
+
+// The sts rules replace exchangedTokenHeader with a token exchanged using a
+// subject JWT bound to tokenExchangeSubjectAudience and the RFC 8693 exchange
+// fields below.
+const (
+	exchangedTokenHeader         = "X-Exchanged-Token"
+	tokenExchangeSubjectAudience = "e2e-sts-jwt.ate.dev"
+	tokenExchangeAudience        = "e2e-api.ate.dev"
+	tokenExchangeResource        = "https://e2e-api.ate.dev/v1"
+	tokenExchangeScope           = "read"
+	tokenExchangeTenant          = "e2e-tenant"
+)
+
 // The hosts of the fail-closed cases.
 const (
-	unfetchableHost  = "unfetchable.egresscredinject.invalid"
-	unservedHost     = "unserved.egresscredinject.invalid"
-	unauthorizedHost = "unauthorized.egresscredinject.invalid"
+	unfetchableHost      = "unfetchable.egresscredinject.invalid"
+	unservedHost         = "unserved.egresscredinject.invalid"
+	unauthorizedHost     = "unauthorized.egresscredinject.invalid"
+	tokenDeniedHost      = "token-denied.egresscredinject.invalid"
+	tokenBadRequestHost  = "token-badreq.egresscredinject.invalid"
+	tokenUnavailableHost = "token-unavailable.egresscredinject.invalid"
 )
 
 // placeholder is the value the actor sends in each injected header.
@@ -100,19 +126,21 @@ var withPlaceholder = []string{
 //     secret and for a namespace outside the atespace's authorization
 //     (default-deny), 403 or 500 for a URI naming a provider this gateway
 //     does not serve — over HTTPS and plain HTTP alike.
+//   - token exchange: a fetch of the sts origin echoes the access token its
+//     /token issued for this actor's JWT, over HTTPS and plain HTTP. ateapi
+//     rejects a policy with a reserved additional_parameters key.
 //
-// The echo origin runs in the cluster, so its HTTPS side needs the gateway to
-// trust the service-DNS signer its certificate comes from, which
-// hack/setup-e2e-egress-tls-kind.sh adds after the install. The install must
-// be made with the bundled provider, which deploys the k8s-credential-provider
-// and points the egress gateway at it. Locally:
+// The echo and sts origins run in the cluster, so the gateway has to trust
+// the service-DNS signer their certificates come from, for HTTPS and for
+// token exchange. hack/setup-e2e-egress-tls-kind.sh adds both after the
+// install. The install must be made with the bundled provider, which deploys
+// the k8s-credential-provider and points the egress gateway at it. Locally:
 //
-//	hack/install-ate-kind.sh --deploy-atenet --credential-provider='{"name":"k8s.io"}'
+//	go run ./cmd/ate-setup --kind deploy atenet --credential-provider='{"name":"k8s.io"}'
 //	hack/setup-e2e-egress-tls-kind.sh
 //	hack/run-e2e-kind.sh ./internal/e2e/suites/egresscredinject -v -args --no-color
 func TestActorEgressCredentialInjection(t *testing.T) {
-	env, err := e2e.CheckEnv("BUCKET_NAME", "KO_DOCKER_REPO")
-	if err != nil {
+	if _, err := e2e.CheckEnv("KO_DOCKER_REPO"); err != nil {
 		t.Fatalf("CheckEnv failed: %v", err)
 	}
 	ctx := context.Background()
@@ -121,16 +149,17 @@ func TestActorEgressCredentialInjection(t *testing.T) {
 	echo := e2e.DeployServerPod(t, ctx, echoServer)
 	// The name the service-DNS signer certifies.
 	echoHost := echo.SvcName()
+	stsHost := e2e.DeployServerPod(t, ctx, stsServer).SvcName()
 
 	e2e.ConfigureCredentialProvider(t)
 
-	probeNamespace, _ = e2e.DeployProbe(t, env["BUCKET_NAME"], "egresscredinject", e2e.WithTrustBundle())
+	probeNamespace, _ = e2e.DeployProbe(t, "egresscredinject", e2e.WithTrustBundle())
 
 	const id = "probe-credinject"
-	createAndResumeActor(t, ctx, clients, id, echoHost)
-	waitForActorState(t, ctx, clients, id, ateapipb.ActorState_ACTOR_STATE_RUNNING)
-	actor, err := clients.SubstrateAPI.GetActor(ctx, &ateapipb.GetActorRequest{
-		Actor: &ateapipb.ObjectRef{Atespace: probeNamespace, Name: id},
+	createAndResumeActor(t, ctx, clients, id, echoHost, stsHost)
+	waitForActorState(t, ctx, clients, id, ateapi.ActorState_ACTOR_STATE_RUNNING)
+	actor, err := clients.SubstrateAPI.GetActor(ctx, &ateapi.GetActorRequest{
+		Actor: &ateapi.ObjectRef{Atespace: probeNamespace, Name: id},
 	})
 	if err != nil {
 		t.Fatalf("GetActor %q: %v", id, err)
@@ -175,6 +204,77 @@ func TestActorEgressCredentialInjection(t *testing.T) {
 		})
 	}
 
+	withExchangePlaceholder := []string{"header=" + url.QueryEscape(exchangedTokenHeader+":"+placeholder)}
+	var firstExchangedToken string
+	for _, scheme := range []string{"https", "http"} {
+		t.Run("token exchange/"+scheme, func(t *testing.T) {
+			origin := scheme + "://" + stsHost + "/echoheaders"
+			echoed := assertEchoedHeaders(t, "token exchange fetch", fetchEcho(t, ctx, rc, id, origin, withExchangePlaceholder))
+			wantPrefix := wantExchangedTokenPrefix(actor.GetMetadata())
+			got := echoed[exchangedTokenHeader]
+			if !strings.HasPrefix(got, wantPrefix) {
+				t.Errorf("upstream received %s %q, want prefix %q", exchangedTokenHeader, got, wantPrefix)
+			}
+			if firstExchangedToken == "" {
+				firstExchangedToken = got
+			}
+			cached := assertEchoedHeaders(t, "cached token exchange fetch", fetchEcho(t, ctx, rc, id, origin, withExchangePlaceholder))
+			if cachedGot := cached[exchangedTokenHeader]; cachedGot != got {
+				t.Errorf("second %s fetch received %q, want cached %q", scheme, cachedGot, got)
+			}
+			unasked := assertEchoedHeaders(t, "token exchange fetch without placeholder", fetchEcho(t, ctx, rc, id, origin, nil))
+			if got, ok := unasked[exchangedTokenHeader]; ok {
+				t.Errorf("upstream received %s %q on a request that did not carry it, want none", exchangedTokenHeader, got)
+			}
+		})
+	}
+
+	t.Run("token exchange/decoupled and cross-actor isolation", func(t *testing.T) {
+		const otherID = "probe-credinject-2"
+		echoHosts := []string{echoHost, echoHost + ".cluster.local"}
+		otherHTTPS, otherHTTP := e2e.EgressAllowHTTPS(echoHosts...), e2e.EgressAllowHTTP(echoHosts...)
+		otherEffect := &ateapi.HttpRuleEffects{ReplaceHeaders: []*ateapi.CredentialHeader{tokenExchangeInjection("https://" + stsHost + "/token")}}
+		otherHTTPS.Https.Effects = otherEffect
+		otherHTTP.Http.Effects = otherEffect
+		// No rule allows stsHost: token_url does not require a matching https rule.
+		createAndResumeActorWithRules(t, ctx, clients, otherID, []*ateapi.EgressRule{otherHTTPS, otherHTTP})
+		waitForActorState(t, ctx, clients, otherID, ateapi.ActorState_ACTOR_STATE_RUNNING)
+		otherActor, err := clients.SubstrateAPI.GetActor(ctx, &ateapi.GetActorRequest{
+			Actor: &ateapi.ObjectRef{Atespace: probeNamespace, Name: otherID},
+		})
+		if err != nil {
+			t.Fatalf("GetActor %q: %v", otherID, err)
+		}
+		echoed := assertEchoedHeaders(t, "decoupled token exchange fetch",
+			fetchEcho(t, ctx, rc, otherID, "https://"+echoHost+"/echoheaders", withExchangePlaceholder))
+		got := echoed[exchangedTokenHeader]
+		wantPrefix := wantExchangedTokenPrefix(otherActor.GetMetadata())
+		if !strings.HasPrefix(got, wantPrefix) {
+			t.Errorf("upstream received %s %q, want prefix %q", exchangedTokenHeader, got, wantPrefix)
+		}
+		if firstExchangedToken != "" && got == firstExchangedToken {
+			t.Errorf("second actor received first actor's cached token %q", got)
+		}
+	})
+
+	t.Run("token exchange with a reserved additional parameter", func(t *testing.T) {
+		inj := tokenExchangeInjection("https://" + stsHost + "/token")
+		inj.TokenExchange.AdditionalParameters = []*ateapi.FormEntry{{Key: "subject_token", Value: "forged"}}
+		rule := e2e.EgressAllowHTTPS(stsHost)
+		rule.Https.Effects = &ateapi.HttpRuleEffects{ReplaceHeaders: []*ateapi.CredentialHeader{inj}}
+		ref := &ateapi.ObjectRef{Atespace: probeNamespace, Name: id + "-rejected"}
+		_, err := clients.SubstrateAPI.CreateActorEgressPolicy(ctx, &ateapi.CreateActorEgressPolicyRequest{
+			Actor: ref,
+			EgressPolicy: &ateapi.EgressPolicy{
+				Metadata: &ateapi.ResourceMetadata{Atespace: probeNamespace, Name: resources.SingletonName},
+				Rules:    []*ateapi.EgressRule{rule},
+			},
+		})
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "additional_parameters") {
+			t.Errorf("CreateActorEgressPolicy with reserved additional_parameters key: %v, want InvalidArgument mentioning additional_parameters", err)
+		}
+	})
+
 	// Fail closed: each of these rules names a credential that cannot be
 	// injected, and the denial must be the mapped status, not a request that
 	// went out without the credential. No retries: the gateway answers these
@@ -182,32 +282,58 @@ func TestActorEgressCredentialInjection(t *testing.T) {
 	tests := []struct {
 		name         string
 		host         string
+		params       []string
 		wantStatuses []string
+		forbidInBody string
 	}{{
 		name:         "unfetchable secret",
 		host:         unfetchableHost,
+		params:       withPlaceholder,
 		wantStatuses: []string{"403"},
 	}, {
 		// Agentgateway denies an unserved provider as 403; Envoy uses 500.
 		name:         "unserved provider",
 		host:         unservedHost,
+		params:       withPlaceholder,
 		wantStatuses: []string{"403", "500"},
 	}, {
 		name:         "unauthorized namespace",
 		host:         unauthorizedHost,
+		params:       withPlaceholder,
 		wantStatuses: []string{"403"},
+	}, {
+		name:         "token exchange invalid_grant",
+		host:         tokenDeniedHost,
+		params:       withExchangePlaceholder,
+		wantStatuses: []string{"403"},
+		forbidInBody: "actor denied",
+	}, {
+		name:         "token exchange invalid_request",
+		host:         tokenBadRequestHost,
+		params:       withExchangePlaceholder,
+		wantStatuses: []string{"500"},
+		forbidInBody: "bad exchange",
+	}, {
+		name:         "token exchange unavailable",
+		host:         tokenUnavailableHost,
+		params:       withExchangePlaceholder,
+		wantStatuses: []string{"503"},
+		forbidInBody: "sts overloaded",
 	}}
 	for _, tt := range tests {
 		for _, leg := range legs {
 			t.Run(tt.name+"/"+leg.scheme, func(t *testing.T) {
 				origin := leg.scheme + "://" + tt.host + "/"
-				withDial := slices.Concat(withPlaceholder, []string{"dial=" + url.QueryEscape(leg.dial)})
+				withDial := slices.Concat(tt.params, []string{"dial=" + url.QueryEscape(leg.dial)})
 				got := probeFetch(t, ctx, rc, id, origin, withDial)
 				if got.Error != "" {
 					t.Fatalf("fetch of %s failed at the transport (%s), want an HTTP denial %v from the gateway", origin, got.Error, tt.wantStatuses)
 				}
 				if !slices.Contains(tt.wantStatuses, got.Status) {
 					t.Errorf("fetch of %s returned status %s, want one of %v", origin, got.Status, tt.wantStatuses)
+				}
+				if tt.forbidInBody != "" && (strings.Contains(got.Body, tt.forbidInBody) || strings.Contains(got.Body, stsHost)) {
+					t.Errorf("fetch of %s body %q leaked STS detail", origin, got.Body)
 				}
 			})
 		}
@@ -267,14 +393,14 @@ func assertEchoedHeaders(t *testing.T, step string, resp fetchResponse) map[stri
 		t.Fatalf("%s: TLS through the MITM egress gateway failed: %s", step, resp.Error)
 	}
 	if resp.Status != "200" {
-		t.Fatalf("%s: status %s, want 200 (an injection failure would deny with 403/500/503; is the provider deployed, the gateway installed with --credential-provider='{\"name\":\"k8s.io\"}', and hack/setup-e2e-egress-tls-kind.sh run so the gateway trusts the echo origin's certificate?) body %q", step, resp.Status, resp.Body)
+		t.Fatalf("%s: status %s, want 200 (an injection or token-exchange failure denies with 403/500/503; is the provider deployed, the gateway installed with --credential-provider='{\"name\":\"k8s.io\"}', and hack/setup-e2e-egress-tls-kind.sh run so the gateway trusts the echo and sts certificates?) body %q", step, resp.Status, resp.Body)
 	}
 	return decodeEchoedHeaders(t, step, resp.Body)
 }
 
 // checkActorJWT checks the claims of an injected actor JWT against the actor
 // and the echo rules' actor_jwt source. It does not verify the signature.
-func checkActorJWT(t *testing.T, jwt string, actor *ateapipb.ResourceMetadata) {
+func checkActorJWT(t *testing.T, jwt string, actor *ateapi.ResourceMetadata) {
 	t.Helper()
 	parts := strings.Split(jwt, ".")
 	if len(parts) != 3 {
@@ -358,39 +484,25 @@ func probeFetch(t *testing.T, ctx context.Context, rc *e2e.RouterClient, id, ori
 
 // createAndResumeActor first deletes any actor left by an earlier run, since
 // actor records outlive the fixture namespace. echoHost is the echo origin's
-// name, whose rules inject a credential the provider resolves.
-func createAndResumeActor(t *testing.T, ctx context.Context, clients *e2e.Clients, id, echoHost string) {
+// name, whose rules inject a credential the provider resolves, and stsHost is
+// the sts origin's, whose rules inject an exchanged token.
+func createAndResumeActor(t *testing.T, ctx context.Context, clients *e2e.Clients, id, echoHost, stsHost string) {
 	t.Helper()
-	ref := &ateapipb.ObjectRef{Atespace: probeNamespace, Name: id}
-	// NotFound is the normal case on a fresh run. Other errors don't stop the
-	// test, but they are logged in case CreateActor then fails.
-	if _, err := clients.SubstrateAPI.SuspendActor(ctx, &ateapipb.SuspendActorRequest{Actor: ref}); err != nil && status.Code(err) != codes.NotFound {
-		t.Logf("removing leftover actor %q: SuspendActor: %v", id, err)
-	}
-	if _, err := clients.SubstrateAPI.DeleteActor(ctx, &ateapipb.DeleteActorRequest{Actor: ref}); err != nil && status.Code(err) != codes.NotFound {
-		t.Logf("removing leftover actor %q: DeleteActor: %v", id, err)
-	}
-	if _, err := clients.SubstrateAPI.CreateActor(ctx, &ateapipb.CreateActorRequest{Actor: &ateapipb.Actor{
-		Metadata:      &ateapipb.ResourceMetadata{Atespace: probeNamespace, Name: id},
-		ActorTemplate: &ateapipb.ObjectRef{Atespace: probeNamespace, Name: probeTemplate},
-	}}); err != nil {
-		t.Fatalf("CreateActor %q: %v", id, err)
-	}
-	t.Cleanup(func() {
-		if _, err := clients.SubstrateAPI.SuspendActor(ctx, &ateapipb.SuspendActorRequest{Actor: ref}); err != nil {
-			t.Logf("cleanup: SuspendActor %q: %v", id, err)
-		}
-		if _, err := clients.SubstrateAPI.DeleteActor(ctx, &ateapipb.DeleteActorRequest{Actor: ref}); err != nil {
-			t.Logf("cleanup: DeleteActor %q failed, actor leaked (remove with: kubectl ate delete actor %s -a %s): %v", id, id, probeNamespace, err)
-		}
-	})
 	// Exercise each credential outcome on both HTTP and HTTPS: the echo
 	// origin's credential resolves, and each fail-closed host's cannot.
 	echoHTTPSRule := e2e.EgressInjectHeader("Authorization", "Bearer ", e2e.CredentialInjectionURI, echoHost, echoHost+".cluster.local")
 	echoHTTPSRule.Https.Effects.ReplaceHeaders = append(echoHTTPSRule.Https.Effects.ReplaceHeaders, actorJWTInjection())
 	echoHTTPRule := e2e.EgressInjectHeaderHTTP("Authorization", "Bearer ", e2e.CredentialInjectionURI, echoHost, echoHost+".cluster.local")
 	echoHTTPRule.Http.Effects.ReplaceHeaders = append(echoHTTPRule.Http.Effects.ReplaceHeaders, actorJWTInjection())
-	rules := []*ateapipb.EgressRule{echoHTTPSRule, echoHTTPRule}
+	// Both the https and http rules exchange at sts's /token.
+	// The .cluster.local name is what the actor's resolver asks for through the
+	// cluster DNS search path, and actor DNS answers only names a rule allows.
+	stsHosts := []string{stsHost, stsHost + ".cluster.local"}
+	stsHTTPSRule, stsHTTPRule := e2e.EgressAllowHTTPS(stsHosts...), e2e.EgressAllowHTTP(stsHosts...)
+	stsEffect := &ateapi.HttpRuleEffects{ReplaceHeaders: []*ateapi.CredentialHeader{tokenExchangeInjection("https://" + stsHost + "/token")}}
+	stsHTTPSRule.Https.Effects = stsEffect
+	stsHTTPRule.Http.Effects = stsEffect
+	rules := []*ateapi.EgressRule{echoHTTPSRule, echoHTTPRule, stsHTTPSRule, stsHTTPRule}
 	for _, credential := range []struct {
 		host string
 		uri  string
@@ -404,29 +516,98 @@ func createAndResumeActor(t *testing.T, ctx context.Context, clients *e2e.Client
 			e2e.EgressInjectHeaderHTTP("Authorization", "Bearer ", credential.uri, credential.host),
 		)
 	}
+	for _, failure := range []struct {
+		host string
+		path string
+	}{
+		{tokenDeniedHost, "/token/invalid-grant"},
+		{tokenBadRequestHost, "/token/invalid-request"},
+		{tokenUnavailableHost, "/token/unavailable"},
+	} {
+		effect := &ateapi.HttpRuleEffects{ReplaceHeaders: []*ateapi.CredentialHeader{tokenExchangeInjection("https://" + stsHost + failure.path)}}
+		httpsRule, httpRule := e2e.EgressAllowHTTPS(failure.host), e2e.EgressAllowHTTP(failure.host)
+		httpsRule.Https.Effects = effect
+		httpRule.Http.Effects = effect
+		rules = append(rules, httpsRule, httpRule)
+	}
+	createAndResumeActorWithRules(t, ctx, clients, id, rules)
+}
+
+func createAndResumeActorWithRules(t *testing.T, ctx context.Context, clients *e2e.Clients, id string, rules []*ateapi.EgressRule) {
+	t.Helper()
+	ref := &ateapi.ObjectRef{Atespace: probeNamespace, Name: id}
+	// NotFound is the normal case on a fresh run. Other errors don't stop the
+	// test, but they are logged in case CreateActor then fails.
+	if _, err := clients.SubstrateAPI.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: ref}); err != nil && status.Code(err) != codes.NotFound {
+		t.Logf("removing leftover actor %q: SuspendActor: %v", id, err)
+	}
+	if _, err := clients.SubstrateAPI.DeleteActor(ctx, &ateapi.DeleteActorRequest{Actor: ref}); err != nil && status.Code(err) != codes.NotFound {
+		t.Logf("removing leftover actor %q: DeleteActor: %v", id, err)
+	}
+	if _, err := clients.SubstrateAPI.CreateActor(ctx, &ateapi.CreateActorRequest{Actor: &ateapi.Actor{
+		Metadata:      &ateapi.ResourceMetadata{Atespace: probeNamespace, Name: id},
+		ActorTemplate: &ateapi.ObjectRef{Atespace: probeNamespace, Name: probeTemplate},
+	}}); err != nil {
+		t.Fatalf("CreateActor %q: %v", id, err)
+	}
+	t.Cleanup(func() {
+		if _, err := clients.SubstrateAPI.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: ref}); err != nil {
+			t.Logf("cleanup: SuspendActor %q: %v", id, err)
+		}
+		if _, err := clients.SubstrateAPI.DeleteActor(ctx, &ateapi.DeleteActorRequest{Actor: ref}); err != nil {
+			t.Logf("cleanup: DeleteActor %q failed, actor leaked (remove with: kubectl ate delete actor %s -a %s): %v", id, id, probeNamespace, err)
+		}
+	})
 	e2e.EnsureEgressPolicy(t, ctx, clients, ref, rules...)
 
-	if _, err := clients.SubstrateAPI.ResumeActor(ctx, &ateapipb.ResumeActorRequest{Actor: ref}); err != nil {
+	if _, err := clients.SubstrateAPI.ResumeActor(ctx, &ateapi.ResumeActorRequest{Actor: ref}); err != nil {
 		t.Fatalf("ResumeActor %q: %v", id, err)
 	}
 }
 
-func actorJWTInjection() *ateapipb.CredentialHeader {
-	return &ateapipb.CredentialHeader{
+func wantExchangedTokenPrefix(actor *ateapi.ResourceMetadata) string {
+	return fmt.Sprintf("Bearer exchanged.%s.%s.actor/%s/%s.ttl=%d.%s.uid=%s.%s.urn:ietf:params:oauth:token-type:access_token.%s.seq=",
+		tokenExchangeSubjectAudience, tokenExchangeAudience,
+		actor.GetAtespace(), actor.GetName(),
+		actorJWTLifetime, tokenExchangeScope, actor.GetUid(),
+		tokenExchangeResource, tokenExchangeTenant)
+}
+
+func actorJWTInjection() *ateapi.CredentialHeader {
+	return &ateapi.CredentialHeader{
 		Header: actorJWTHeader,
-		ActorJwt: &ateapipb.ActorJwtSource{
+		ActorJwt: &ateapi.ActorJwtSource{
 			Audiences:         []string{actorJWTAudience},
 			ExpirationSeconds: actorJWTLifetime,
 		},
 	}
 }
 
-func waitForActorState(t *testing.T, ctx context.Context, clients *e2e.Clients, actorName string, want ateapipb.ActorState) {
+func tokenExchangeInjection(tokenURL string) *ateapi.CredentialHeader {
+	return &ateapi.CredentialHeader{
+		Header: exchangedTokenHeader,
+		Prefix: "Bearer ",
+		TokenExchange: &ateapi.TokenExchangeSource{
+			TokenUrl: tokenURL,
+			SubjectActorJwt: &ateapi.ActorJwtSource{
+				Audiences:         []string{tokenExchangeSubjectAudience},
+				ExpirationSeconds: actorJWTLifetime,
+			},
+			Resources:            []string{tokenExchangeResource},
+			Audiences:            []string{tokenExchangeAudience},
+			Scopes:               []string{tokenExchangeScope},
+			RequestedTokenType:   "urn:ietf:params:oauth:token-type:access_token",
+			AdditionalParameters: []*ateapi.FormEntry{{Key: "tenant", Value: tokenExchangeTenant}},
+		},
+	}
+}
+
+func waitForActorState(t *testing.T, ctx context.Context, clients *e2e.Clients, actorName string, want ateapi.ActorState) {
 	t.Helper()
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := clients.SubstrateAPI.GetActor(ctx, &ateapipb.GetActorRequest{
-			Actor: &ateapipb.ObjectRef{Atespace: probeNamespace, Name: actorName},
+		resp, err := clients.SubstrateAPI.GetActor(ctx, &ateapi.GetActorRequest{
+			Actor: &ateapi.ObjectRef{Atespace: probeNamespace, Name: actorName},
 		})
 		if err == nil && resp.GetStatus().GetState() == want {
 			return

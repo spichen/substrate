@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,6 +34,9 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/svid/x509svid"
+	"go.ate.dev/substrate/api/ateapi/v1"
+	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
+	"go.ate.dev/substrate/api/objectstore/v1"
 	"go.ate.dev/substrate/cmd/atelet/internal/actordirs"
 	"go.ate.dev/substrate/cmd/atelet/internal/apivalidation"
 	"go.ate.dev/substrate/cmd/atelet/internal/ateletpath"
@@ -49,10 +52,12 @@ import (
 	"go.ate.dev/substrate/internal/ateattr"
 	"go.ate.dev/substrate/internal/ateinterceptors"
 	"go.ate.dev/substrate/internal/atelet"
+	"go.ate.dev/substrate/internal/bootid"
 	"go.ate.dev/substrate/internal/clustertrustbundle"
 	"go.ate.dev/substrate/internal/credbundle"
 	"go.ate.dev/substrate/internal/imagecache"
 	"go.ate.dev/substrate/internal/installdefaults"
+	"go.ate.dev/substrate/internal/k8sresolver"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/otlprelay"
 	"go.ate.dev/substrate/internal/pluginsocket"
@@ -61,16 +66,12 @@ import (
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/internal/serverboot"
+	"go.ate.dev/substrate/internal/serverboot/pprofserver"
 	"go.ate.dev/substrate/internal/substratex509"
 	"go.ate.dev/substrate/internal/version"
 	"go.ate.dev/substrate/internal/volume"
-	"go.ate.dev/substrate/internal/volume/csi"
-	atev1alpha1 "go.ate.dev/substrate/pkg/api/v1alpha1"
 	"go.ate.dev/substrate/pkg/client/clientset/versioned"
-	"go.ate.dev/substrate/pkg/client/informers/externalversions"
 	"go.ate.dev/substrate/pkg/objectstorage"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
-	objectstorev1 "go.ate.dev/substrate/pkg/proto/objectstorepb/v1"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
@@ -85,10 +86,13 @@ import (
 	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
-	kubeinformers "k8s.io/client-go/informers"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/kubernetes"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/lru"
 )
@@ -97,6 +101,7 @@ var (
 	port              = pflag.Int("port", atelet.DefaultPort, "The port to listen on")
 	metricsListenAddr = pflag.String("metrics-listen-addr", ":9090", "Address and port the prometheus metrics server should listen on.")
 	healthListenAddr  = pflag.String("health-listen-addr", ":9091", "Address and port the /readyz and /healthz probe server should listen on.")
+	pprofCfg          = pprofserver.RegisterFlags(pflag.CommandLine)
 
 	grpcServerCredBundle  = pflag.String("grpc-server-cred-bundle", "/run/podidentity.podcert.ate.dev/credential-bundle.pem", "Credential bundle atelet presents as its gRPC serving certificate.")
 	clientCACerts         = pflag.String("client-ca-certs", "/run/podidentity.podcert.ate.dev/trust-bundle.pem", "CA bundle used to verify gRPC client certificates.")
@@ -122,6 +127,7 @@ var (
 	otlpRelaySocket = pflag.String("otlp-relay-socket", nodepath.AteletOTLPSocketPath(), "Unix socket to serve the OTLP relay on, which forwards the node's worker telemetry to OTEL_EXPORTER_OTLP_ENDPOINT so worker pods need no network path to the collector. Empty disables the relay.")
 
 	actorStatsPollInterval = pflag.Duration("actor-stats-poll-interval", time.Minute, fmt.Sprintf("Actor resource utilization sampling frequency. 0 disables the sampling entirely; minimum accepted value is %v.", minActorStatsPollInterval))
+	watchNamespace         = pflag.String("watch-namespace", "", "Namespace containing the WorkerPools and worker Pods to watch. Empty watches all namespaces. Does not scope cluster resources.")
 
 	drainDelay   = pflag.Duration("drain-delay", 0, "How long to keep accepting new RPCs after SIGTERM before starting the gRPC drain.")
 	drainTimeout = pflag.Duration("drain-timeout", 5*time.Minute, "Deadline for the graceful gRPC drain on shutdown. In-flight RPCs still running past it are forcefully cancelled.")
@@ -150,10 +156,17 @@ func main() {
 	if err := serverboot.SetLogLevel(*logLevelFlag); err != nil {
 		serverboot.Fatal(ctx, "Invalid --log-level", err)
 	}
-	if err := preview.Init(*previewFlags...); err != nil {
+	if _, err := preview.New(*previewFlags...); err != nil {
 		serverboot.Fatal(ctx, "Invalid --preview", err)
 	}
+	if err := pprofCfg.Validate(); err != nil {
+		serverboot.Fatal(ctx, "Invalid pprof configuration", err)
+	}
 	slog.InfoContext(ctx, "atelet starting", slog.String("version", version.Version))
+	if err := serverboot.ValidateWatchNamespace(*watchNamespace); err != nil {
+		serverboot.Fatal(ctx, "Invalid --watch-namespace", err)
+	}
+	slog.InfoContext(ctx, "Resolved workload watch scope", "watch-namespace", *watchNamespace, "all-namespaces", *watchNamespace == "")
 	if err := rejectStorageEnv(); err != nil {
 		serverboot.Fatal(ctx, "Invalid environment", err)
 	}
@@ -207,6 +220,7 @@ func main() {
 	serving := make(chan struct{})
 	readiness.AddCheck("serving", servingCheck(serving))
 	go serverboot.StartMetricsServer(ctx, *metricsListenAddr)
+	go pprofserver.Start(ctx, pprofCfg)
 	go serverboot.StartHealthServer(ctx, *healthListenAddr, readiness)
 
 	// The OTLP relay lets the worker pods on this node export telemetry over a
@@ -249,9 +263,34 @@ func main() {
 		imageCredsKeychain = kc
 	}
 
+	// Validated before the caches are cleared, so a directory the flags
+	// reject is never emptied.
 	if err := validateImageCacheGCFlags(); err != nil {
 		serverboot.Fatal(ctx, "Invalid image cache GC flags", err)
 	}
+	if err := validateSandboxAssetCacheFlags(); err != nil {
+		serverboot.Fatal(ctx, "Invalid sandbox asset cache flags", err)
+	}
+	if err := validateSnapshotCacheFlags(); err != nil {
+		serverboot.Fatal(ctx, "Invalid snapshot cache flags", err)
+	}
+	bootID, err := bootid.Read(bootid.Path)
+	if err != nil {
+		serverboot.Fatal(ctx, "Failed to read the node's boot ID", err)
+	}
+	// kubelet creates the hostPath 0755.
+	if err := os.Chmod(ateletpath.AteletBasePath, 0o700); err != nil {
+		serverboot.Fatal(ctx, "Failed to make atelet's base path owner-only", err)
+	}
+	cleared, err := clearCachesAfterReboot(bootID, ateletpath.CacheBootIDFile, ateletpath.LegacyCacheBootIDFile, nodepath.ActorsDir, nodepath.WorkersDir(),
+		*imageCacheDir, *sandboxAssetCacheDir, *snapshotCacheDir)
+	if err != nil {
+		serverboot.Fatal(ctx, "Failed to clear the caches after a reboot", err)
+	}
+	if cleared {
+		slog.InfoContext(ctx, "Cleared the node-local caches after a node reboot")
+	}
+
 	imageCache, err := imagecache.New(*imageCacheDir,
 		imagecache.WithKeychain(imageCredsKeychain),
 		imagecache.WithLocalhostRegistryReplacement(*localhostRegistryReplacement),
@@ -266,9 +305,6 @@ func main() {
 		go newImageCacheGC(imageCache, *imageCacheDir).Run(ctx)
 	}
 
-	if err := validateSandboxAssetCacheFlags(); err != nil {
-		serverboot.Fatal(ctx, "Invalid sandbox asset cache flags", err)
-	}
 	sandboxAssetCache, err := openSandboxAssetCache(ctx, *sandboxAssetCacheDir, *sandboxAssetCacheMinAge, *sandboxAssetFetchTimeout, nodepath.ActorsDir, nodepath.WorkersDir())
 	if err != nil {
 		serverboot.Fatal(ctx, "Failed to open sandbox asset cache", err)
@@ -280,9 +316,6 @@ func main() {
 	}
 	if err := filecachegc.Start(ctx, ateattr.FileCacheSandboxAsset, sandboxAssetCache, sandboxAssetCacheGCFlags, fileCacheInstruments); err != nil {
 		serverboot.Fatal(ctx, "Failed to start the sandbox asset cache GC", err)
-	}
-	if err := validateSnapshotCacheFlags(); err != nil {
-		serverboot.Fatal(ctx, "Invalid snapshot cache flags", err)
 	}
 	snapshotCache, err := openSnapshotCache(ctx, *snapshotCacheDir, *snapshotCacheMinAge, *snapshotCacheFetchTimeout)
 	if err != nil {
@@ -318,11 +351,9 @@ func main() {
 			// crash-looping every actor operation on the node.
 			slog.ErrorContext(ctx, "Actor stats sampling disabled: failed to create instruments", slog.Any("err", err))
 		} else {
-			startStatsPoller(ctx, interval, statsInst, k8sClient)
+			startStatsPoller(ctx, interval, statsInst, k8sClient, *watchNamespace)
 		}
 	}
-
-	csiDriverConfigGetter := &directCSIDriverConfigGetter{client: ateClient}
 
 	trustBundles, err := clustertrustbundle.NewClient(k8sClient, func(o *metav1.ListOptions) {
 		o.FieldSelector = fields.OneTermEqualSelector("metadata.name", trustbundle.EgressCTB).String()
@@ -362,7 +393,6 @@ func main() {
 	}
 
 	dialOpts, err := ateapiauth.DialOptions(ateapiauth.ClientConfig{
-		K8sClient:        k8sClient,
 		CAFile:           *ateapiCAFile,
 		ServerName:       *ateapiServerName,
 		ClientCredBundle: *grpcServerCredBundle,
@@ -370,6 +400,7 @@ func main() {
 	if err != nil {
 		serverboot.Fatal(ctx, "Failed to build ateapi client credentials", err)
 	}
+	dialOpts = append(dialOpts, grpc.WithResolvers(k8sresolver.NewBuilder(k8sClient)))
 	// atelet acts for the system, not a user, so it always opts in to the
 	// preview features the server enables.
 	dialOpts = append(dialOpts, preview.DialOptionsWithOptIn()...)
@@ -378,11 +409,10 @@ func main() {
 		serverboot.Fatal(ctx, "Failed to create ateapi client", err)
 	}
 	defer ateapiConn.Close()
-	workerService := ateapipb.NewWorkerServiceClient(ateapiConn)
+	workerService := ateapi.NewWorkerServiceClient(ateapiConn)
 
-	bootID, err := readBootID(bootIDPath)
-	if err != nil {
-		serverboot.Fatal(ctx, "Failed to read the node's boot ID", err)
+	if err := snapshottracker.MigrateSnapshotStateFiles(); err != nil {
+		serverboot.Fatal(ctx, "Failed to migrate the actors' snapshot state files", err)
 	}
 	// The snapshot tracker's workers get a context of their own, cancelled only
 	// once the gRPC server has drained, so background snapshot work keeps
@@ -413,8 +443,8 @@ func main() {
 		ctx,
 		workerDialer,
 		wrappedAnonGCS,
-		objectstorev1.NewNodeProviderClient(objectStorePluginConn),
-		objectstorev1.NewAssetProviderClient(objectStorePluginConn),
+		objectstore.NewNodeProviderClient(objectStorePluginConn),
+		objectstore.NewAssetProviderClient(objectStorePluginConn),
 		*objectStorePluginSocket,
 		imageCache,
 		sandboxAssetCache,
@@ -422,7 +452,6 @@ func main() {
 		runtimes,
 		instruments,
 		volPlugins,
-		csiDriverConfigGetter,
 		systemInfoVolumes,
 		snapshots,
 		workerService,
@@ -463,30 +492,25 @@ func main() {
 	// binary) is logged by the informer and leaves the files as they are.
 	//
 	// 0 disables periodic resync. Both react to watch events and retry on their own.
-	ateFactory := externalversions.NewSharedInformerFactory(ateClient, 0)
-	// Watch only worker pods on this node, the same way the kubelet watches only its own pods.
-	// The apiserver indexes pods by spec.nodeName, so list and watch cost scales with
-	// the pods on this node, not the whole cluster.
-	workerPodFactory := kubeinformers.NewSharedInformerFactoryWithOptions(k8sClient, 0,
-		kubeinformers.WithTweakListOptions(func(o *metav1.ListOptions) {
-			o.FieldSelector = "spec.nodeName=" + ateletIdentity.NodeName
-			o.LabelSelector = workerPoolLabel
-		}))
-	// Pre-download each local worker's default runtime, as the syncer plans
-	// the worker, so the first Run/Restore on this node hits the cache.
-	// Best-effort: on failure the on-demand fetch in ensureSandboxAssets
-	// still covers correctness.
-	prewarmer := newRuntimePrewarmer(runtimes, wmService)
-	go prewarmer.run(ctx)
+	ateFactory, workerPodFactory := newWorkerInformers(ateClient, k8sClient, *watchNamespace, ateletIdentity.NodeName)
+	eventBroadcaster := events.NewBroadcaster(&events.EventSinkImpl{Interface: k8sClient.EventsV1()})
+	if err := eventBroadcaster.StartRecordingToSinkWithContext(ctx); err != nil {
+		serverboot.Fatal(ctx, "Failed to start the event broadcaster", err)
+	}
+	defer eventBroadcaster.Shutdown()
+
 	// Keep a sandbox runtimes file in each local worker's directory: the
 	// runtimes of the enabled versions of its pool's SandboxConfig,
-	// rewritten when the config changes.
+	// rewritten when the config changes, with the default runtime's assets
+	// linked under the directory so they stay cached while no actor runs
+	// them.
 	_, err = startWorkerSandboxSyncer(ctx,
 		workerPodFactory.Core().V1().Pods(),
-		ateFactory.Api().V1alpha1().WorkerPools(),
-		ateFactory.Api().V1alpha1().SandboxConfigs(),
+		ateFactory.Ate().V1().WorkerPools(),
+		ateFactory.Ate().V1().SandboxConfigs(),
 		wmService,
-		nodepath.WorkersDir(), runtimes, prewarmer)
+		nodepath.WorkersDir(), runtimes,
+		eventBroadcaster.NewRecorder(newEventScheme(), "atelet"))
 	if err != nil {
 		// Without the syncer no runtime is ever indexed, so no actor could run.
 		serverboot.Fatal(ctx, "Failed to start the worker sandbox runtimes syncer", err)
@@ -516,7 +540,7 @@ func main() {
 
 	ateletpb.RegisterWorkerSupportServer(workerFacingSrv, &workerSupportServer{
 		workers: workerService,
-		control: ateapipb.NewControlClient(ateapiConn),
+		control: ateapi.NewControlClient(ateapiConn),
 	})
 	go func() {
 		if err := workerFacingSrv.Serve(workerFacingLis); err != nil {
@@ -551,6 +575,16 @@ func main() {
 	}
 	cancelWait()
 	slog.InfoContext(ctx, "Shutdown complete")
+}
+
+// newEventScheme returns a Scheme with core Kubernetes and ATE CRD types
+// registered so the event recorder can resolve ObjectReferences for both
+// regarding (Pod) and related (SandboxConfig, WorkerPool).
+func newEventScheme() *k8sruntime.Scheme {
+	s := k8sruntime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(s))
+	utilruntime.Must(atev1.AddToScheme(s))
+	return s
 }
 
 // servingCheck is the readiness check that holds /readyz at 503 until served
@@ -671,15 +705,6 @@ func drainOnShutdown(ctx context.Context, srv *grpc.Server, readiness *serverboo
 	return done
 }
 
-// directCSIDriverConfigGetter retrieves CSIDriverConfig via direct API call rather than a cluster-wide watch informer.
-type directCSIDriverConfigGetter struct {
-	client versioned.Interface
-}
-
-func (g *directCSIDriverConfigGetter) Get(name string) (*atev1alpha1.CSIDriverConfig, error) {
-	return g.client.ApiV1alpha1().CSIDriverConfigs().Get(context.Background(), name, metav1.GetOptions{})
-}
-
 // Atelet is a service that allows controlling workloads on individual
 // workers.
 type Atelet struct {
@@ -704,20 +729,19 @@ type Atelet struct {
 	// anonGCSClient reads gs:// assets the plugin cannot serve, without credentials.
 	anonGCSClient objectstorage.ObjectStorage
 	// objectStorePlugin moves external snapshot files between the node and storage.
-	objectStorePlugin objectstorev1.NodeProviderClient
+	objectStorePlugin objectstore.NodeProviderClient
 	// assetPlugin fetches every sandbox asset first; anonGCSClient reads a gs://
 	// asset it cannot serve.
-	assetPlugin objectstorev1.AssetProviderClient
+	assetPlugin objectstore.AssetProviderClient
 	// pluginSocket is the object-store plugin's socket, for error messages.
 	pluginSocket string
 	// snapshotScratchDir holds short-lived manifest directories; it must be
 	// inside the node plugin's root.
-	snapshotScratchDir    string
-	instruments           *Instruments
-	mu                    sync.RWMutex
-	volumePlugins         map[string]volume.VolumePluginWorkerPlane
-	csiDriverConfigGetter csi.CSIDriverConfigGetter
-	systemInfoVolumes     *systemInfoVolumeRefresher
+	snapshotScratchDir string
+	instruments        *Instruments
+	mu                 sync.RWMutex
+	volumePlugins      map[string]volume.VolumePluginWorkerPlane
+	systemInfoVolumes  *systemInfoVolumeRefresher
 
 	// snapshots tracks each actor's snapshots on this node.
 	snapshots *snapshottracker.Tracker
@@ -730,11 +754,18 @@ type Atelet struct {
 	// failures, so a restore that can never succeed stops being retried (see
 	// boundRetryableRestoreError).
 	restoreFailures restoreFailureCounter
-	// bootID is the node's boot ID (see readBootID), recorded in the manifest
+	// bootID is the node's boot ID (see bootid.Read), recorded in the manifest
 	// of each local snapshot. A local snapshot recording another, or none,
 	// was written before the node last rebooted.
 	bootID string
+	// checkpointTimeout is defaultCheckpointTimeout. Shortened in tests.
+	checkpointTimeout time.Duration
 }
+
+// defaultCheckpointTimeout bounds a Checkpoint once it detaches from the
+// caller's context, so a hung worker or object-store upload cannot hold the
+// actor's lock forever.
+const defaultCheckpointTimeout = 5 * time.Minute
 
 var _ ateletpb.AteletServer = (*Atelet)(nil)
 
@@ -752,8 +783,8 @@ func NewService(
 	ctx context.Context,
 	workerDialer *WorkerDialer,
 	anonGCSClient objectstorage.ObjectStorage,
-	objectStorePlugin objectstorev1.NodeProviderClient,
-	assetPlugin objectstorev1.AssetProviderClient,
+	objectStorePlugin objectstore.NodeProviderClient,
+	assetPlugin objectstore.AssetProviderClient,
 	pluginSocket string,
 	imageCache *imagecache.Store,
 	sandboxAssetCache *filecache.Store,
@@ -761,30 +792,29 @@ func NewService(
 	runtimes *runtimeIndex,
 	instruments *Instruments,
 	volumePlugins map[string]volume.VolumePluginWorkerPlane,
-	csiDriverConfigGetter csi.CSIDriverConfigGetter,
 	systemInfoVolumes *systemInfoVolumeRefresher,
 	snapshots *snapshottracker.Tracker,
-	workers ateapipb.WorkerServiceClient,
+	workers ateapi.WorkerServiceClient,
 	bootID string,
 ) *Atelet {
 	wms := &Atelet{
-		workerDialer:          workerDialer,
-		imageCache:            imageCache,
-		sandboxAssetCache:     sandboxAssetCache,
-		snapshotCache:         snapshotCache,
-		runtimes:              runtimes,
-		anonGCSClient:         anonGCSClient,
-		objectStorePlugin:     objectStorePlugin,
-		assetPlugin:           assetPlugin,
-		pluginSocket:          pluginSocket,
-		snapshotScratchDir:    ateletpath.SnapshotScratchDir,
-		instruments:           instruments,
-		volumePlugins:         volumePlugins,
-		csiDriverConfigGetter: csiDriverConfigGetter,
-		systemInfoVolumes:     systemInfoVolumes,
-		snapshots:             snapshots,
-		workerActorJWTs:       newWorkerActorJWTs(workers),
-		bootID:                bootID,
+		workerDialer:       workerDialer,
+		imageCache:         imageCache,
+		sandboxAssetCache:  sandboxAssetCache,
+		snapshotCache:      snapshotCache,
+		runtimes:           runtimes,
+		anonGCSClient:      anonGCSClient,
+		objectStorePlugin:  objectStorePlugin,
+		assetPlugin:        assetPlugin,
+		pluginSocket:       pluginSocket,
+		snapshotScratchDir: ateletpath.SnapshotScratchDir,
+		instruments:        instruments,
+		volumePlugins:      volumePlugins,
+		systemInfoVolumes:  systemInfoVolumes,
+		snapshots:          snapshots,
+		workerActorJWTs:    newWorkerActorJWTs(workers),
+		bootID:             bootID,
+		checkpointTimeout:  defaultCheckpointTimeout,
 	}
 	return wms
 }
@@ -829,24 +859,23 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 		_ = os.RemoveAll(staging)
 		return nil, err
 	}
-	committed := false
+	committed, workerCalled := false, false
 	defer func() {
 		if err == nil {
 			return
 		}
 		_ = os.RemoveAll(staging)
-		if committed {
+		// A failed RunWorkload can return before the worker has deleted the
+		// containers it started with these binaries, so they stay until
+		// Terminate or the next Run or Restore.
+		if committed && !workerCalled {
 			_ = os.RemoveAll(ateletpath.SandboxAssetsDir(actorUID))
 		}
 	}()
 
 	s.systemInfoVolumes.Deregister(actorUID)
 	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
-		return nil, fmt.Errorf("while resetting actor dirs: %w", err)
-	}
-
-	if err := s.mountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes()); err != nil {
-		return nil, err
+		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
 	}
 
 	// Record the sandbox binaries this actor is running so a later Checkpoint
@@ -869,8 +898,17 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	if registration, err = s.systemInfoVolumes.Register(actorUID, actorRef, systemInfoVolumesFor(actorUID, req.GetSpec())); err != nil {
 		return nil, err
 	}
-	containerSpecs, err := s.prepareOCIBundles(ctx, actorUID, actorRef, req.GetSpec())
+	containerSpecs, err := s.prepareOCIBundles(ctx, actorUID, req.GetSpec())
 	if err != nil {
+		return nil, err
+	}
+	// Mount after the containers' users are known, since a volume's group
+	// comes from them.
+	groups, err := externalVolumeGroups(req.GetSpec(), containerSpecs)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.mountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes(), groups); err != nil {
 		return nil, err
 	}
 
@@ -886,7 +924,9 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 
 	// Tell worker to start the workload. gVisor uses RunscPath; the micro-VM
 	// runtime uses the full RuntimeAssetPaths set.
-	if _, err := client.RunWorkload(ctx, &ateworkerpb.RunWorkloadRequest{
+	workerCalled = true
+	workerResp, err := client.RunWorkload(ctx, &ateworkerpb.RunWorkloadRequest{
+		ActivationUid:         req.GetActivationUid(),
 		Atespace:              actorRef.Atespace,
 		ActorName:             actorRef.Name,
 		ActorTemplateAtespace: req.GetActorTemplateAtespace(),
@@ -898,11 +938,12 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 		ActorDirs:             ateletpath.ActorDirs(actorUID),
 		EgressGateway:         toWorkerEgressGateway(req.GetEgressGateway()),
 		Resources:             toAteworkerResources(req.GetResources()),
-	}); err != nil {
-		return nil, fmt.Errorf("while calling worker RunWorkload: %w", err)
+	})
+	if err != nil {
+		return nil, workerCallError("RunWorkload", err)
 	}
 
-	return &ateletpb.RunResponse{}, nil
+	return &ateletpb.RunResponse{WorkerEpoch: workerResp.GetWorkerEpoch()}, nil
 }
 
 var snapshotSizeBytes metric.Int64Histogram
@@ -1020,6 +1061,19 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 		return &ateletpb.CheckpointResponse{State: state}, nil
 	}
 
+	// Detach from caller cancellation once the checkpoint is underway so a
+	// caller timeout does not abort the checkpoint after the worker has
+	// started stopping the workload; a retry waits on lockActor for this
+	// attempt to finish and commit. Keep the later of the caller's deadline
+	// and checkpointTimeout so a hung worker or upload cannot hold the
+	// actor's lock forever without shortening a longer caller deadline.
+	deadline := time.Now().Add(s.checkpointTimeout)
+	if d, ok := ctx.Deadline(); ok && d.After(deadline) {
+		deadline = d
+	}
+	opCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+
 	// Checkpoint requests no longer carry the sandbox config; recover the
 	// version this actor was started with from the on-node record and re-fetch
 	// it (a cache hit) so worker can drive runsc, and so we can pin it into the
@@ -1031,7 +1085,7 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	op.sandboxClass = sandboxRec.SandboxClass
 
 	tAssets := time.Now()
-	assetPaths, err := s.ensureSandboxAssets(ctx, sandboxRec, ateletpath.SandboxAssetsDir(actorUID))
+	assetPaths, err := s.ensureSandboxAssets(opCtx, sandboxRec, ateletpath.SandboxAssetsDir(actorUID))
 	dAssets = time.Since(tAssets)
 	if err != nil {
 		return nil, err
@@ -1039,7 +1093,7 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 
 	checkpointDir := ateletpath.CheckpointStateDir(actorUID)
 
-	client, err := s.dialWorker(ctx, req.GetWorkerPodUid())
+	client, err := s.dialWorker(opCtx, req.GetWorkerPodUid())
 	if err != nil {
 		return nil, err
 	}
@@ -1053,7 +1107,7 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	}
 
 	tWorker := time.Now()
-	resp, err := client.CheckpointWorkload(ctx, &ateworkerpb.CheckpointWorkloadRequest{
+	resp, err := client.CheckpointWorkload(opCtx, &ateworkerpb.CheckpointWorkloadRequest{
 		Atespace:              actorRef.Atespace,
 		ActorName:             actorRef.Name,
 		ActorTemplateAtespace: req.GetActorTemplateAtespace(),
@@ -1066,13 +1120,18 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	})
 	dWorker = time.Since(tWorker)
 	if err != nil {
-		// TODO: Worker should classify checkpoint failures, and set "should-crash"
-		// in the metadata if the error is not retriable.
-		return nil, fmt.Errorf("while calling worker CheckpointWorkload: %w", err)
+		// TODO(#3046): Worker should classify checkpoint failures that left
+		// the workload intact as retriable.
+		return nil, workerCallError("CheckpointWorkload", err)
 	}
 	// The snapshot commits on this node once worker has written it, in either
 	// upload mode.
-	snap := snapshottracker.SnapshotRef{Snapshot: req.GetSnapshot(), CommitTime: time.Now(), Actor: actorRef}
+	snap := snapshottracker.SnapshotRef{
+		Snapshot:             req.GetSnapshot(),
+		CommitTime:           time.Now(),
+		Actor:                actorRef,
+		RequiredCapabilities: resp.GetCapabilities().GetRequired(),
+	}
 
 	s.systemInfoVolumes.Deregister(actorUID)
 
@@ -1091,7 +1150,7 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	var state *ateletpb.ActorSnapshotState
 	switch mode := req.GetUploadConfig().GetMode(); mode {
 	case ateletpb.UploadMode_UPLOAD_MODE_DEFERRED:
-		if err := s.moveLocalCheckpoint(ctx, req, sandboxRec); err != nil {
+		if err := s.moveLocalCheckpoint(opCtx, req, sandboxRec); err != nil {
 			dPersist = time.Since(tPersist)
 			return nil, fmt.Errorf("while moving to local snapshot: %w", err)
 		}
@@ -1099,10 +1158,10 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	case ateletpb.UploadMode_UPLOAD_MODE_IMMEDIATE:
 		// CheckpointWorkload has already deleted the workload, so a retried
 		// Checkpoint cannot redo this upload. It waits for the object-store plugin
-		// as long as ctx allows, and a plugin error reaches the control plane as
+		// as long as opCtx allows, and a plugin error reaches the control plane as
 		// Internal, which crashes the actor.
 		// TODO(#362): Because we do not cache the external snapshot files when upload fails, we have to mark the Actor as CRASHED.
-		if err := s.uploadExternalCheckpoint(ctx, req, checkpointDir, sandboxRec); err != nil {
+		if err := s.uploadExternalCheckpoint(opCtx, req, checkpointDir, sandboxRec); err != nil {
 			dPersist = time.Since(tPersist)
 			return nil, fmt.Errorf("while uploading external snapshot: %w", err)
 		}
@@ -1112,8 +1171,8 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 		// The snapshot is durable now, so the local copy only saves a
 		// download: failing to keep it must not fail the checkpoint.
 		// RemoveActorFilesExceptState cleans up checkpointDir if the move fails.
-		if err := s.moveLocalCheckpoint(ctx, req, sandboxRec); err != nil {
-			slog.WarnContext(ctx, "Failed to keep a local copy of the uploaded snapshot", slog.Any("actor", actorRef), slog.Any("err", err))
+		if err := s.moveLocalCheckpoint(opCtx, req, sandboxRec); err != nil {
+			slog.WarnContext(opCtx, "Failed to keep a local copy of the uploaded snapshot", slog.Any("actor", actorRef), slog.Any("err", err))
 		} else {
 			state = s.snapshots.CommitLocal(actorUID, snap)
 		}
@@ -1123,7 +1182,7 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	dPersist = time.Since(tPersist)
 
 	tCleanup := time.Now()
-	err = s.cleanUpAfterCheckpoint(ctx, req, state.GetLatestLocal() != nil)
+	err = s.cleanUpAfterCheckpoint(opCtx, req, state.GetLatestLocal() != nil)
 	dCleanup = time.Since(tCleanup)
 	if err != nil {
 		return nil, err
@@ -1258,7 +1317,9 @@ func (s *Atelet) moveLocalCheckpoint(ctx context.Context, req *ateletpb.Checkpoi
 	// Stage the files worker reported and the snapshot manifest inside
 	// checkpointDir before renaming the directory into local-checkpoint/, so a
 	// failure leaves nothing under local-checkpoint/ and ResetActorDirs cleans
-	// checkpointDir up.
+	// checkpointDir up. Staging links the files, so checkpointDir still holds
+	// them for a retried CheckpointWorkload if atelet dies before the snapshot
+	// commits.
 	stageDir := filepath.Join(checkpointDir, ".staged")
 	if err := root.RemoveAll(stageDir); err != nil {
 		return fmt.Errorf("while clearing local checkpoint staging directory: %w", err)
@@ -1282,8 +1343,8 @@ func (s *Atelet) moveLocalCheckpoint(ctx context.Context, req *ateletpb.Checkpoi
 		if err := root.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 			return fmt.Errorf("while creating parent directory for %s: %w", dst, err)
 		}
-		if err := root.Rename(src, dst); err != nil {
-			return fmt.Errorf("failed to move %s to %s: %w", src, dst, err)
+		if err := root.Link(src, dst); err != nil {
+			return fmt.Errorf("failed to link %s to %s: %w", src, dst, err)
 		}
 	}
 
@@ -1301,6 +1362,11 @@ func (s *Atelet) moveLocalCheckpoint(ctx context.Context, req *ateletpb.Checkpoi
 
 	if err := root.MkdirAll(filepath.Dir(localDir), 0o700); err != nil {
 		return fmt.Errorf("while creating local checkpoint directory: %w", err)
+	}
+	// An attempt that died after this rename, before the snapshot committed,
+	// left localDir behind.
+	if err := root.RemoveAll(localDir); err != nil {
+		return fmt.Errorf("while removing uncommitted local snapshot: %w", err)
 	}
 	if err := root.Rename(stageDir, localDir); err != nil {
 		return fmt.Errorf("failed to move %s to %s: %w", stageDir, localDir, err)
@@ -1631,11 +1697,11 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	}
 	defer endStart()
 
-	// Not crashing the actor, because terminal errors here indicate problems with atelet,
-	// node or the disk itself.
+	// Canceled so ate-api-server retries instead of crashing the actor. A
+	// failure here points at atelet or the node's disk, not the actor.
 	s.systemInfoVolumes.Deregister(actorUID)
 	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
-		return nil, fmt.Errorf("while resetting actor dirs: %w", err)
+		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
 	}
 	// A restore may bring another runtime than the one staged here before,
 	// so the assets dir is emptied for it; Run swaps a staged set in
@@ -1643,25 +1709,21 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	if err := resetSandboxAssetsDir(actorUID); err != nil {
 		return nil, err
 	}
-	// The record below is written before RestoreWorkload, so until then it
-	// describes the previous activation; a failed restore must not leave this
-	// one's asset links behind for a later Terminate to take for that record's.
-	// Nor its snapshot files: staged ones are links into the snapshot cache
-	// or copies, and either would hold the cache's entries, or disk, until
-	// the next lifecycle call resets the directory.
+	// The record below is written just before RestoreWorkload. Until then it
+	// describes the previous activation, so a failed restore removes this
+	// one's asset links. Once RestoreWorkload is issued, the assets stay: the
+	// call can fail before the worker has deleted the containers it started
+	// with them. Staged snapshot files are always removed, so their links or
+	// copies do not hold the snapshot cache's entries, or disk.
+	workerCalled := false
 	defer func() {
 		if err != nil {
-			_ = os.RemoveAll(ateletpath.SandboxAssetsDir(actorUID))
+			if !workerCalled {
+				_ = os.RemoveAll(ateletpath.SandboxAssetsDir(actorUID))
+			}
 			_ = os.RemoveAll(ateletpath.RestoreStateDir(actorUID))
 		}
 	}()
-
-	tMount := time.Now()
-	mountErr := s.mountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes())
-	dMount = time.Since(tMount)
-	if mountErr != nil {
-		return nil, mountErr
-	}
 
 	checkpointDir := ateletpath.RestoreStateDir(actorUID)
 	localDir := ateletpath.LocalSnapshotDir(actorUID, req.GetSnapshot().GetSnapshotUuid())
@@ -1765,7 +1827,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 			return err
 		}
 		t := time.Now()
-		containerSpecs, err = s.prepareOCIBundles(gctx, actorUID, actorRef, req.GetSpec())
+		containerSpecs, err = s.prepareOCIBundles(gctx, actorUID, req.GetSpec())
 		dBundles = time.Since(t)
 		if err != nil {
 			prepFailedPhase = ateattr.SnapshotPhaseOCIUnpack
@@ -1781,6 +1843,17 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 			dAssets, dBundles = assetsAfterCollateral(prepFailedPhase, dAssets), 0
 		}
 		return nil, err
+	}
+	// Mount after the containers' users are known, as Run does.
+	groups, err := externalVolumeGroups(req.GetSpec(), containerSpecs)
+	if err != nil {
+		return nil, err
+	}
+	tMount := time.Now()
+	mountErr := s.mountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes(), groups)
+	dMount = time.Since(tMount)
+	if mountErr != nil {
+		return nil, mountErr
 	}
 
 	client, err := s.dialWorker(ctx, req.GetWorkerPodUid())
@@ -1808,7 +1881,9 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	// The worker_restore phase is opaque from here; worker logs its own breakdown of
 	// this call as "Actor restore phases".
 	tWorker := time.Now()
-	_, err = client.RestoreWorkload(ctx, &ateworkerpb.RestoreWorkloadRequest{
+	workerCalled = true
+	workerResp, err := client.RestoreWorkload(ctx, &ateworkerpb.RestoreWorkloadRequest{
+		ActivationUid:         req.GetActivationUid(),
 		Atespace:              actorRef.Atespace,
 		ActorName:             actorRef.Name,
 		ActorTemplateAtespace: req.GetActorTemplateAtespace(),
@@ -1828,7 +1903,21 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 		return nil, s.boundRetryableRestoreError(actorUID, req.GetSnapshot().GetSnapshotUuid(), workerRestoreError(ctx, err))
 	}
 
-	return &ateletpb.RestoreResponse{}, nil
+	return &ateletpb.RestoreResponse{WorkerEpoch: workerResp.GetWorkerEpoch()}, nil
+}
+
+// workerCallError is atelet's error for a failed call to the worker's rpc. A
+// worker that is unavailable, refusing workloads until it registers or
+// unreachable because its process is gone, is reported as Unavailable, so
+// ateapi keeps the actor's state and assignment for a retry instead of
+// crashing it. Once a restarted worker registers again, or when its pod is
+// gone, ateapi crashes the actors it hosted on its own. Anything else reaches
+// the caller as Internal.
+func workerCallError(rpc string, err error) error {
+	if status.Code(err) == codes.Unavailable {
+		return apierror.Unavailable("worker %s: the worker is unavailable: %s", rpc, status.Convert(err).Message())
+	}
+	return fmt.Errorf("while calling worker %s: %w", rpc, err)
 }
 
 // DetachActor makes the actor's latest local snapshot durable, then deletes the
@@ -2160,7 +2249,6 @@ func prepareDurableDirVolume(path string) error {
 func (s *Atelet) prepareOCIBundles(
 	ctx context.Context,
 	actorUID string,
-	actorRef resources.ActorRef,
 	spec *ateletpb.WorkloadSpec,
 ) ([]*ateworkerpb.ContainerSpec, error) {
 	// Prepare host folders for volume types that need them.
@@ -2182,19 +2270,25 @@ func (s *Atelet) prepareOCIBundles(
 			envs = append(envs, fmt.Sprintf("%s=%s", env.GetName(), env.GetValue()))
 		}
 		g.Go(func() error {
-			imageConfig, err := prepareOCIDirectory(gCtx, s.imageCache, actorUID, ctr.GetName(), ctr.GetImage(), spec.GetVolumes(), ctr.GetVolumeMounts())
+			img, cwd, err := prepareOCIDirectory(gCtx, s.imageCache, actorUID, ctr.GetName(), ctr.GetImage(), spec.GetVolumes(), ctr.GetVolumeMounts())
 			if err != nil {
 				return wrapFileSystemErr(fmt.Sprintf("while creating %q OCI bundle", ctr.GetName()), err)
 			}
-			args, err := resolveProcessArgs(imageConfig, ctr.GetCommand(), ctr.GetArgs())
+			args, err := resolveProcessArgs(&img.Config, ctr.GetCommand(), ctr.GetArgs())
 			if err != nil {
 				return fmt.Errorf("while resolving process args for container %q: %w", ctr.GetName(), err)
 			}
+			user, err := resolveImageUser(img, ctr.GetSecurityContext())
+			if err != nil {
+				return fmt.Errorf("while resolving user for container %q: %w", ctr.GetName(), err)
+			}
 			containerSpecs[i] = &ateworkerpb.ContainerSpec{
 				Args:         args,
-				Env:          resolveActorEnv(imageConfig, envs),
+				Env:          resolveActorEnv(&img.Config, envs),
 				Capabilities: resolveCapabilities(ctr.GetSecurityContext().GetCapabilities()),
 				Resources:    toAteworkerResources(ctr.GetResources()),
+				User:         user,
+				Cwd:          cwd,
 			}
 			return nil
 		})
@@ -2320,6 +2414,10 @@ func toWorkerWakeupProbe(in *ateletpb.WakeupProbe) *ateworkerpb.WakeupProbe {
 }
 
 type WorkerDialer struct {
+	// mu makes the lookup, create and insert in DialWorkerPod atomic, so
+	// concurrent dials for a pod share one conn. NewClient does no I/O, so
+	// holding mu across it is cheap.
+	mu    sync.Mutex
 	conns *lru.Cache
 }
 
@@ -2350,6 +2448,9 @@ var workerSocketPath = nodepath.WorkerSocketPath
 
 func (d *WorkerDialer) DialWorkerPod(ctx context.Context, podUID string) (*grpc.ClientConn, error) {
 	key := podUID
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
 
 	connAny, ok := d.conns.Get(key)
 	if ok {

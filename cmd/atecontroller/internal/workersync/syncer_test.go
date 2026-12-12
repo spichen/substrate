@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,18 +15,22 @@
 package workersync
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	atev1alpha1 "go.ate.dev/substrate/pkg/api/v1alpha1"
+	"go.ate.dev/substrate/api/ateapi/v1"
+	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	atefake "go.ate.dev/substrate/pkg/client/clientset/versioned/fake"
 	"go.ate.dev/substrate/pkg/client/informers/externalversions"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	appsv1 "k8s.io/api/apps/v1"
@@ -51,8 +55,9 @@ const (
 	otherPodUID = "22222222-2222-2222-2222-222222222222"
 )
 
-// workerPod builds a pod the informer's label selector matches. An empty ip
-// leaves the pod unregistrable, the shape a pod has before its sandbox is up.
+// workerPod builds a pod the informer's label selector matches, scheduled to a
+// node. An empty ip leaves the pod with no status, so not Ready, the shape a
+// pod has before its sandbox is up.
 func workerPod(ns, name, poolName, uid, ip string) *corev1.Pod {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -83,23 +88,22 @@ func workerPod(ns, name, poolName, uid, ip string) *corev1.Pod {
 	return pod
 }
 
-func workerPool(ns, name string, labels map[string]string) *atev1alpha1.WorkerPool {
-	return &atev1alpha1.WorkerPool{
+func workerPool(ns, name string, labels map[string]string) *atev1.WorkerPool {
+	return &atev1.WorkerPool{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels},
-		Spec:       atev1alpha1.WorkerPoolSpec{SandboxClasses: []atev1alpha1.WorkerPoolSandboxClass{{Name: atev1alpha1.SandboxClassGvisor}}},
+		Spec:       atev1.WorkerPoolSpec{SandboxClasses: []atev1.WorkerPoolSandboxClass{{Name: atev1.SandboxClassGvisor}}},
 	}
 }
 
 // registeredWorker is a Worker in the shape the syncer would have registered
 // for the given pod, for seeding the fake API before a test runs.
-func registeredWorker(ns, poolName, podName, uid, ip string) *ateapipb.Worker {
-	return &ateapipb.Worker{
-		Metadata:        &ateapipb.ResourceMetadata{Name: uid},
+func registeredWorker(ns, poolName, podName, uid string) *ateapi.Worker {
+	return &ateapi.Worker{
+		Metadata:        &ateapi.ResourceMetadata{Name: uid},
 		WorkerNamespace: ns,
 		WorkerPool:      poolName,
 		WorkerPod:       podName,
 		WorkerPodUid:    uid,
-		Ips:             []string{ip},
 		NodeName:        "node1",
 	}
 }
@@ -107,7 +111,7 @@ func registeredWorker(ns, poolName, podName, uid, ip string) *ateapipb.Worker {
 // newWorkerPoolInformer builds the WorkerPool informer the syncer reads, backed
 // by a fake clientset that holds initPools. Nothing is cached until the factory
 // starts.
-func newWorkerPoolInformer(initPools ...*atev1alpha1.WorkerPool) (*atefake.Clientset, externalversions.SharedInformerFactory, cache.SharedIndexInformer) {
+func newWorkerPoolInformer(initPools ...*atev1.WorkerPool) (*atefake.Clientset, externalversions.SharedInformerFactory, cache.SharedIndexInformer) {
 	objs := make([]runtime.Object, 0, len(initPools))
 	for _, pool := range initPools {
 		objs = append(objs, pool)
@@ -115,23 +119,23 @@ func newWorkerPoolInformer(initPools ...*atev1alpha1.WorkerPool) (*atefake.Clien
 	//nolint:staticcheck // NewSimpleClientset is the only available fake clientset for versioned CRDs.
 	client := atefake.NewSimpleClientset(objs...)
 	factory := externalversions.NewSharedInformerFactory(client, 0)
-	return client, factory, factory.Api().V1alpha1().WorkerPools().Informer()
+	return client, factory, factory.Ate().V1().WorkerPools().Informer()
 }
 
 // setupSyncerTest wires a running syncer to a fake Control API and a fake
 // Kubernetes, driving it end to end through pod and pool events and the queue.
 // It returns the fake Kubernetes and the fake clientset the pools live in.
-func setupSyncerTest(t *testing.T, ctx context.Context, api *fakeControl, initPools ...*atev1alpha1.WorkerPool) (*fake.Clientset, *atefake.Clientset) {
+func setupSyncerTest(t *testing.T, ctx context.Context, api *fakeControl, initPools ...*atev1.WorkerPool) (*fake.Clientset, *atefake.Clientset) {
 	t.Helper()
 
 	//nolint:staticcheck // NewSimpleClientset is what the informer machinery takes.
 	fakeK8s := fake.NewSimpleClientset()
-	workerFactory, workerInformer := WorkerPodInformer(fakeK8s)
+	workerFactory, workerInformer := WorkerPodInformer(fakeK8s, "")
 	poolClient, poolFactory, workerPoolInformer := newWorkerPoolInformer(initPools...)
 
 	// Start before the factories: the informer's initial list is what seeds the
 	// queue with the pods that already exist.
-	NewWorkerPoolSyncer(api, fakeK8s.CoreV1(), fakeK8s.AppsV1(), workerInformer, workerPoolInformer, 2).Start(ctx)
+	NewWorkerPoolSyncer(api, fakeK8s.CoreV1(), fakeK8s.AppsV1(), workerInformer, workerPoolInformer, "", 2).Start(ctx)
 	workerFactory.Start(ctx.Done())
 	poolFactory.Start(ctx.Done())
 	workerFactory.WaitForCacheSync(ctx.Done())
@@ -145,12 +149,12 @@ func setupSyncerTest(t *testing.T, ctx context.Context, api *fakeControl, initPo
 // factories or worker goroutines. It returns those caches alongside the syncer.
 // The syncer's pod and apps clients are a fake clientset that the caches do not
 // watch.
-func setupReconcileTest(t *testing.T, api *fakeControl, initPools ...*atev1alpha1.WorkerPool) (*WorkerPoolSyncer, cache.Indexer, cache.Indexer) {
+func setupReconcileTest(t *testing.T, api *fakeControl, initPools ...*atev1.WorkerPool) (*WorkerPoolSyncer, cache.Indexer, cache.Indexer) {
 	t.Helper()
 
 	//nolint:staticcheck // NewSimpleClientset is what the informer machinery takes.
 	fakeK8s := fake.NewSimpleClientset()
-	_, workerInformer := WorkerPodInformer(fakeK8s)
+	_, workerInformer := WorkerPodInformer(fakeK8s, "")
 	_, _, workerPoolInformer := newWorkerPoolInformer()
 	poolIndexer := workerPoolInformer.GetIndexer()
 	for _, pool := range initPools {
@@ -159,7 +163,83 @@ func setupReconcileTest(t *testing.T, api *fakeControl, initPools ...*atev1alpha
 		}
 	}
 
-	return NewWorkerPoolSyncer(api, fakeK8s.CoreV1(), fakeK8s.AppsV1(), workerInformer, workerPoolInformer, 2), workerInformer.GetIndexer(), poolIndexer
+	return NewWorkerPoolSyncer(api, fakeK8s.CoreV1(), fakeK8s.AppsV1(), workerInformer, workerPoolInformer, "", 2), workerInformer.GetIndexer(), poolIndexer
+}
+
+func TestStartupScanRespectsNamespace(t *testing.T) {
+	for _, namespace := range []string{"agent-workloads", ""} {
+		t.Run("namespace="+namespace, func(t *testing.T) {
+			var logs bytes.Buffer
+			oldLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(oldLogger) })
+			api := newFakeControl()
+			// Put the out-of-scope worker on the first page, so skipping it
+			// must still advance to the in-scope worker on the next page.
+			api.listPageSize = 1
+			api.put(registeredWorker("other", "pool", "live", testPodUID))
+			api.put(registeredWorker("agent-workloads", "pool", "deleted", otherPodUID))
+			const thirdPodUID = "33333333-3333-3333-3333-333333333333"
+			api.put(registeredWorker("other", "pool", "also-live", thirdPodUID))
+			kc := fake.NewClientset()
+			_, pods := WorkerPodInformer(kc, namespace)
+			_, _, pools := newWorkerPoolInformer()
+			s := NewWorkerPoolSyncer(api, kc.CoreV1(), kc.AppsV1(), pods, pools, namespace, 2)
+			defer s.queue.ShutDown()
+			s.enqueueRegisteredWorkers(t.Context())
+			for s.queue.Len() > 0 {
+				key, _ := s.queue.Get()
+				if err := s.reconcile(t.Context(), key); err != nil {
+					t.Fatal(err)
+				}
+				s.queue.Done(key)
+			}
+			var want []string
+			if namespace != "" {
+				want = []string{testPodUID, thirdPodUID}
+				for _, fragment := range []string{`"level":"WARN"`, `"count":2`, `"watch-namespace":"agent-workloads"`} {
+					if !strings.Contains(logs.String(), fragment) {
+						t.Errorf("skipped-worker warning lacks %q: %s", fragment, logs.String())
+					}
+				}
+				if count := strings.Count(logs.String(), "skipped registered workers"); count != 1 {
+					t.Errorf("got %d skipped-worker warnings across pages, want one", count)
+				}
+			} else if strings.Contains(logs.String(), "skipped registered workers") {
+				t.Errorf("unexpected skipped-worker warning for all namespaces: %s", logs.String())
+			}
+			if got := api.names(); !slices.Equal(got, want) {
+				t.Fatalf("workers after startup scan = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestReconcileIgnoresWorkerOutsideNamespace(t *testing.T) {
+	var logs bytes.Buffer
+	oldLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(oldLogger) })
+	api := newFakeControl()
+	api.put(registeredWorker("other", "pool", "live", testPodUID))
+	s, _, _ := setupReconcileTest(t, api)
+	defer s.queue.ShutDown()
+	s.watchNamespace = "agent-workloads"
+	// An unexpected queue source must not turn absence from our scoped Pod
+	// cache into deletion of a Worker that belongs to another namespace.
+	if err := s.reconcile(t.Context(), workerKey{namespace: "other", name: "live", uid: testPodUID}); err != nil {
+		t.Fatal(err)
+	}
+	if got := api.names(); !slices.Equal(got, []string{testPodUID}) {
+		t.Fatalf("out-of-scope Worker was deregistered: %v", got)
+	}
+	// The skip is a should-never-happen path: it must be visible in the logs,
+	// not silent.
+	for _, fragment := range []string{`"level":"ERROR"`, "should not happen", `"pod":"other/live"`, `"watch-namespace":"agent-workloads"`} {
+		if !strings.Contains(logs.String(), fragment) {
+			t.Errorf("out-of-scope key diagnostic lacks %q: %s", fragment, logs.String())
+		}
+	}
 }
 
 // seedPod puts a pod in the syncer's cache as though the informer had delivered
@@ -181,9 +261,9 @@ func mustReconcile(t *testing.T, ctx context.Context, s *WorkerPoolSyncer, key w
 }
 
 // waitForWorker polls the registry until the named worker satisfies cond.
-func waitForWorker(t *testing.T, ctx context.Context, api *fakeControl, name string, cond func(*ateapipb.Worker) bool) *ateapipb.Worker {
+func waitForWorker(t *testing.T, ctx context.Context, api *fakeControl, name string, cond func(*ateapi.Worker) bool) *ateapi.Worker {
 	t.Helper()
-	var got *ateapipb.Worker
+	var got *ateapi.Worker
 	err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
 		got = api.get(name)
 		return cond(got), nil
@@ -197,8 +277,8 @@ func waitForWorker(t *testing.T, ctx context.Context, api *fakeControl, name str
 // workerActive reports whether w is registered and ACTIVE. The syncer registers
 // a Worker UNAVAILABLE and marks it available in a later call, so a Worker that
 // exists is not yet one that takes Actors.
-func workerActive(w *ateapipb.Worker) bool {
-	return w.GetStatus().GetState() == ateapipb.WorkerState_WORKER_STATE_ACTIVE
+func workerActive(w *ateapi.Worker) bool {
+	return w.GetStatus().GetState() == ateapi.WorkerState_WORKER_STATE_ACTIVE
 }
 
 func TestSyncer_Lifecycle(t *testing.T) {
@@ -210,8 +290,9 @@ func TestSyncer_Lifecycle(t *testing.T) {
 	api := newFakeControl()
 	fakeK8s, _ := setupSyncerTest(t, ctx, api, workerPool(ns, poolName, map[string]string{"foo": "bar"}))
 
-	// A pod with no IP is not registered: there is nothing to route to yet.
+	// A pod not yet scheduled is not registered: node_name is required.
 	pod := workerPod(ns, podName, poolName, testPodUID, "")
+	pod.Spec.NodeName = ""
 	if _, err := fakeK8s.CoreV1().Pods(ns).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create pod: %v", err)
 	}
@@ -219,24 +300,21 @@ func TestSyncer_Lifecycle(t *testing.T) {
 	// wrong in: the poll only ends early if a worker shows up.
 	err := wait.PollUntilContextTimeout(ctx, 20*time.Millisecond, 300*time.Millisecond, true, func(context.Context) (bool, error) {
 		if got := api.names(); len(got) != 0 {
-			return false, fmt.Errorf("registry holds %v for a pod with no IP, want it empty", got)
+			return false, fmt.Errorf("registry holds %v for a pod with no node, want it empty", got)
 		}
 		return false, nil
 	})
 	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("while checking a pod with no IP stays unregistered: %v", err)
+		t.Fatalf("while checking a pod with no node stays unregistered: %v", err)
 	}
 
-	// Once the pod reports an IP it is registered, with the fields the syncer
-	// copies off its pool.
+	// Once the pod is scheduled and Ready it is registered, with the fields the
+	// syncer copies off its pool.
 	if _, err := fakeK8s.CoreV1().Pods(ns).Update(ctx, workerPod(ns, podName, poolName, testPodUID, "127.0.0.1"), metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update pod: %v", err)
 	}
 
 	got := waitForWorker(t, ctx, api, testPodUID, workerActive)
-	if want := []string{"127.0.0.1"}; !slices.Equal(got.GetIps(), want) {
-		t.Errorf("worker ips = %q, want %q", got.GetIps(), want)
-	}
 	if !maps.Equal(got.GetLabels(), map[string]string{"foo": "bar"}) {
 		t.Errorf("worker labels = %v, want map[foo:bar]", got.GetLabels())
 	}
@@ -244,7 +322,7 @@ func TestSyncer_Lifecycle(t *testing.T) {
 	if err := fakeK8s.CoreV1().Pods(ns).Delete(ctx, podName, metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("delete pod: %v", err)
 	}
-	waitForWorker(t, ctx, api, testPodUID, func(w *ateapipb.Worker) bool { return w == nil })
+	waitForWorker(t, ctx, api, testPodUID, func(w *ateapi.Worker) bool { return w == nil })
 }
 
 // A pool that sets no labels registers a worker carrying none, rather than one
@@ -263,7 +341,7 @@ func TestSyncer_OmittedFields(t *testing.T) {
 		t.Fatalf("create pod: %v", err)
 	}
 
-	got := waitForWorker(t, ctx, api, testPodUID, func(w *ateapipb.Worker) bool { return w != nil })
+	got := waitForWorker(t, ctx, api, testPodUID, func(w *ateapi.Worker) bool { return w != nil })
 	if len(got.GetLabels()) != 0 {
 		t.Errorf("worker labels = %v, want none", got.GetLabels())
 	}
@@ -298,7 +376,7 @@ func TestSyncer_DoesNotInferCapacityFromThePod(t *testing.T) {
 	// The registry here is a fake, so what it holds is exactly what the syncer
 	// sent. The syncer writes no capacity: it comes from the Worker's own
 	// report, which is the worker's to make.
-	got := waitForWorker(t, ctx, api, testPodUID, func(w *ateapipb.Worker) bool { return w != nil })
+	got := waitForWorker(t, ctx, api, testPodUID, func(w *ateapi.Worker) bool { return w != nil })
 	if got.GetStatus().GetCapacity() != nil {
 		t.Errorf("worker capacity = %v, want none", got.GetStatus().GetCapacity())
 	}
@@ -312,7 +390,7 @@ func TestSyncer_SoftDelete_MarksDraining(t *testing.T) {
 	ns, poolName, podName, ip := "ns-drain", "pool1", "worker-drain", "10.0.0.2"
 
 	api := newFakeControl()
-	api.put(registeredWorker(ns, poolName, podName, testPodUID, ip))
+	api.put(registeredWorker(ns, poolName, podName, testPodUID))
 	s, pods, _ := setupReconcileTest(t, api)
 
 	pod := workerPod(ns, podName, poolName, testPodUID, ip)
@@ -323,7 +401,7 @@ func TestSyncer_SoftDelete_MarksDraining(t *testing.T) {
 	if w == nil {
 		t.Fatal("worker should still exist while draining")
 	}
-	if w.GetStatus().GetState() != ateapipb.WorkerState_WORKER_STATE_DRAINING {
+	if w.GetStatus().GetState() != ateapi.WorkerState_WORKER_STATE_DRAINING {
 		t.Errorf("worker state = %v, want DRAINING", w.GetStatus().GetState())
 	}
 }
@@ -335,7 +413,7 @@ func TestSyncer_SoftDelete_NoPodIP(t *testing.T) {
 	ns, poolName, podName := "ns-drain-noip", "pool1", "worker-drain-noip"
 
 	api := newFakeControl()
-	api.put(registeredWorker(ns, poolName, podName, testPodUID, "10.0.0.3"))
+	api.put(registeredWorker(ns, poolName, podName, testPodUID))
 	s, pods, _ := setupReconcileTest(t, api)
 
 	// Same pod as the draining test above, minus the pod IP.
@@ -343,7 +421,7 @@ func TestSyncer_SoftDelete_NoPodIP(t *testing.T) {
 	pod.DeletionTimestamp = &metav1.Time{Time: time.Unix(1, 0)}
 	mustReconcile(t, ctx, s, seedPod(t, pods, pod))
 
-	if got := api.get(testPodUID).GetStatus().GetState(); got != ateapipb.WorkerState_WORKER_STATE_DRAINING {
+	if got := api.get(testPodUID).GetStatus().GetState(); got != ateapi.WorkerState_WORKER_STATE_DRAINING {
 		t.Errorf("worker state = %v, want DRAINING", got)
 	}
 }
@@ -365,8 +443,8 @@ func TestMarkWorkerDraining(t *testing.T) {
 
 	t.Run("already draining returns nil without a write", func(t *testing.T) {
 		api := newFakeControl()
-		w := registeredWorker(ns, poolName, podName, testPodUID, "10.0.0.4")
-		w.Status = &ateapipb.WorkerStatus{State: ateapipb.WorkerState_WORKER_STATE_DRAINING}
+		w := registeredWorker(ns, poolName, podName, testPodUID)
+		w.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_DRAINING}
 		seeded := api.put(w)
 
 		s := &WorkerPoolSyncer{client: api}
@@ -382,13 +460,13 @@ func TestMarkWorkerDraining(t *testing.T) {
 
 	t.Run("active worker marked draining", func(t *testing.T) {
 		api := newFakeControl()
-		api.put(registeredWorker(ns, poolName, podName, testPodUID, "10.0.0.4"))
+		api.put(registeredWorker(ns, poolName, podName, testPodUID))
 
 		s := &WorkerPoolSyncer{client: api}
 		if err := s.markWorkerDraining(ctx, key); err != nil {
 			t.Fatalf("markWorkerDraining = %v, want nil", err)
 		}
-		if got := api.get(testPodUID).GetStatus().GetState(); got != ateapipb.WorkerState_WORKER_STATE_DRAINING {
+		if got := api.get(testPodUID).GetStatus().GetState(); got != ateapi.WorkerState_WORKER_STATE_DRAINING {
 			t.Errorf("worker state = %v, want DRAINING", got)
 		}
 	})
@@ -404,7 +482,7 @@ func TestReconcileDeadWorker(t *testing.T) {
 
 	t.Run("registered worker is removed", func(t *testing.T) {
 		api := newFakeControl()
-		api.put(registeredWorker(ns, poolName, podName, testPodUID, "10.0.0.5"))
+		api.put(registeredWorker(ns, poolName, podName, testPodUID))
 
 		s := &WorkerPoolSyncer{client: api}
 		if err := s.reconcileDeadWorker(ctx, key); err != nil {
@@ -433,8 +511,8 @@ func TestSyncer_ReconcileOrphanedWorkers(t *testing.T) {
 
 	ns, poolName := "ns-recon", "pool1"
 	api := newFakeControl()
-	api.put(registeredWorker(ns, poolName, "worker-live", testPodUID, "10.0.0.9"))
-	api.put(registeredWorker(ns, poolName, "worker-orphan", otherPodUID, "10.0.0.10"))
+	api.put(registeredWorker(ns, poolName, "worker-live", testPodUID))
+	api.put(registeredWorker(ns, poolName, "worker-orphan", otherPodUID))
 
 	s, pods, _ := setupReconcileTest(t, api, workerPool(ns, poolName, nil))
 	// The cache holds only the live pod, so it is an authoritative snapshot.
@@ -464,10 +542,10 @@ func TestSyncer_EnqueueRegisteredWorkers_RetriesTransientListError(t *testing.T)
 	defer cancel()
 
 	api := newFakeControl()
-	api.put(registeredWorker("ns-enq-retry", "pool1", "worker-1", testPodUID, "10.0.0.10"))
+	api.put(registeredWorker("ns-enq-retry", "pool1", "worker-1", testPodUID))
 
 	failsLeft := 1
-	api.setListHook(func(*ateapipb.ListWorkersRequest) error {
+	api.setListHook(func(*ateapi.ListWorkersRequest) error {
 		if failsLeft > 0 {
 			failsLeft--
 			return status.Error(codes.Unavailable, "transient failure")
@@ -492,7 +570,7 @@ func TestSyncer_EnqueueRegisteredWorkers_RetriesTransientListError(t *testing.T)
 // cancelled, rather than spinning forever, when the API stays unavailable.
 func TestSyncer_ListWorkersPageWithRetry_StopsOnContextCancel(t *testing.T) {
 	api := newFakeControl()
-	api.setListHook(func(*ateapipb.ListWorkersRequest) error {
+	api.setListHook(func(*ateapi.ListWorkersRequest) error {
 		return status.Error(codes.Unavailable, "still down")
 	})
 	s, _, _ := setupReconcileTest(t, api)
@@ -520,12 +598,12 @@ func TestSyncer_EnqueueRegisteredWorkers_StreamsPagesAndRetriesLatePage(t *testi
 		"bbbbbbbb-0000-0000-0000-000000000000",
 		"cccccccc-0000-0000-0000-000000000000",
 	} {
-		api.put(registeredWorker("ns", "p", fmt.Sprintf("w%d", i), uid, "10.0.0.1"))
+		api.put(registeredWorker("ns", "p", fmt.Sprintf("w%d", i), uid))
 	}
 
 	// The second page fails once before serving.
 	failed := false
-	api.setListHook(func(req *ateapipb.ListWorkersRequest) error {
+	api.setListHook(func(req *ateapi.ListWorkersRequest) error {
 		if req.GetOptions().GetPageToken() == "1" && !failed {
 			failed = true
 			return status.Error(codes.Unavailable, "transient failure on page")
@@ -545,21 +623,31 @@ func TestSyncer_EnqueueRegisteredWorkers_StreamsPagesAndRetriesLatePage(t *testi
 	}
 }
 
-// A dual-stack pod registers every IP Kubernetes reports, in order.
-func TestSyncer_CreateWorker_DualStack(t *testing.T) {
+// A scheduled pod is registered before it has an IP, and unavailable: its IPs
+// are the worker process's to report when it registers, not the syncer's to
+// copy off the pod.
+func TestSyncer_CreateWorker_BeforePodIP(t *testing.T) {
 	ctx := context.Background()
 
-	ns, podName, poolName := "ns-syncer-dual-stack", "worker-unit-dual-stack", "pool-dual-stack"
+	ns, podName, poolName := "ns-syncer-no-ip", "worker-unit-no-ip", "pool-no-ip"
 
 	api := newFakeControl()
 	s, pods, _ := setupReconcileTest(t, api, workerPool(ns, poolName, nil))
-	pod := workerPod(ns, podName, poolName, testPodUID, "fd00::1")
-	pod.Status.PodIPs = append(pod.Status.PodIPs, corev1.PodIP{IP: "10.0.0.1"})
-	key := seedPod(t, pods, pod)
+	key := seedPod(t, pods, workerPod(ns, podName, poolName, testPodUID, ""))
 
 	mustReconcile(t, ctx, s, key)
-	if got, want := api.get(testPodUID).GetIps(), []string{"fd00::1", "10.0.0.1"}; !slices.Equal(got, want) {
-		t.Fatalf("worker ips = %q, want %q", got, want)
+	got := api.get(testPodUID)
+	if got == nil {
+		t.Fatal("no worker registered for a scheduled pod with no IP")
+	}
+	if got.GetNodeName() != "node1" {
+		t.Errorf("worker node = %q, want node1", got.GetNodeName())
+	}
+	if state := got.GetStatus().GetState(); state != ateapi.WorkerState_WORKER_STATE_UNAVAILABLE {
+		t.Errorf("worker state = %v, want %v", state, ateapi.WorkerState_WORKER_STATE_UNAVAILABLE)
+	}
+	if ips := got.GetStatus().GetIps(); len(ips) != 0 {
+		t.Errorf("worker ips = %q, want none until its worker process registers", ips)
 	}
 }
 
@@ -595,8 +683,8 @@ func TestSyncer_UpdateWorker_RetryOnVersionConflict(t *testing.T) {
 	key := seedPod(t, pods, workerPod(ns, podName, poolName, testPodUID, "10.0.0.1"))
 
 	mustReconcile(t, ctx, s, key)
-	if got, want := api.get(testPodUID).GetIps(), []string{"10.0.0.1"}; !slices.Equal(got, want) {
-		t.Fatalf("worker ips = %q, want %q", got, want)
+	if api.get(testPodUID) == nil {
+		t.Fatal("worker not registered")
 	}
 
 	// Change a mutable worker field on the pool, so the next reconcile has an
@@ -612,7 +700,7 @@ func TestSyncer_UpdateWorker_RetryOnVersionConflict(t *testing.T) {
 	conflicted := false
 	api.setUpdateHookOnce(func(name string) {
 		conflicted = true
-		if _, err := api.DrainWorker(ctx, &ateapipb.DrainWorkerRequest{Worker: &ateapipb.ObjectRef{Name: name}}); err != nil {
+		if _, err := api.DrainWorker(ctx, &ateapi.DrainWorkerRequest{Worker: &ateapi.ObjectRef{Name: name}}); err != nil {
 			t.Errorf("injecting conflict: drain worker: %v", err)
 		}
 	})
@@ -634,7 +722,7 @@ func TestSyncer_UpdateWorker_RetryOnVersionConflict(t *testing.T) {
 	if got.GetLabels()["foo"] != "baz" {
 		t.Errorf("worker labels = %v, want foo=baz", got.GetLabels())
 	}
-	if got.GetStatus().GetState() != ateapipb.WorkerState_WORKER_STATE_DRAINING {
+	if got.GetStatus().GetState() != ateapi.WorkerState_WORKER_STATE_DRAINING {
 		t.Errorf("worker state = %v, want the concurrently injected DRAINING to survive the retry", got.GetStatus().GetState())
 	}
 }
@@ -772,7 +860,7 @@ func TestSyncer_DeletedWorkerPool(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			api := newFakeControl()
-			api.put(registeredWorker(ns, poolName, podName, testPodUID, ip))
+			api.put(registeredWorker(ns, poolName, podName, testPodUID))
 			s, pods, _ := setupReconcileTest(t, api)
 
 			pod := workerPod(ns, podName, poolName, testPodUID, ip)
@@ -791,9 +879,9 @@ func TestSyncer_DeletedWorkerPool(t *testing.T) {
 			if gone := apierrors.IsNotFound(err); gone != tc.deleted {
 				t.Errorf("pod deleted = %v, want %v", gone, tc.deleted)
 			}
-			wantState := ateapipb.WorkerState_WORKER_STATE_ACTIVE
+			wantState := ateapi.WorkerState_WORKER_STATE_ACTIVE
 			if tc.deleted {
-				wantState = ateapipb.WorkerState_WORKER_STATE_DRAINING
+				wantState = ateapi.WorkerState_WORKER_STATE_DRAINING
 			}
 			if state := got.GetStatus().GetState(); state != wantState {
 				t.Errorf("worker state = %v, want %v", state, wantState)
@@ -809,7 +897,7 @@ func TestSyncer_DeletedWorkerPool_NotReadyPod(t *testing.T) {
 	ns, poolName, podName, ip := "ns-deleted-pool-notready", "pool1", "worker-1", "10.0.0.5"
 
 	api := newFakeControl()
-	api.put(registeredWorker(ns, poolName, podName, testPodUID, ip))
+	api.put(registeredWorker(ns, poolName, podName, testPodUID))
 	s, pods, _ := setupReconcileTest(t, api)
 
 	pod := workerPod(ns, podName, poolName, testPodUID, ip)
@@ -822,7 +910,7 @@ func TestSyncer_DeletedWorkerPool_NotReadyPod(t *testing.T) {
 	if _, err := fakeK8s.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("get pod = %v, want NotFound", err)
 	}
-	if got := api.get(testPodUID).GetStatus().GetState(); got != ateapipb.WorkerState_WORKER_STATE_DRAINING {
+	if got := api.get(testPodUID).GetStatus().GetState(); got != ateapi.WorkerState_WORKER_STATE_DRAINING {
 		t.Errorf("worker state = %v, want DRAINING", got)
 	}
 }
@@ -835,7 +923,7 @@ func TestSyncer_DeletedWorkerPool_Errors(t *testing.T) {
 	ns, poolName, podName, ip := "ns-deleted-pool-err", "pool1", "worker-1", "10.0.0.5"
 
 	api := newFakeControl()
-	api.put(registeredWorker(ns, poolName, podName, testPodUID, ip))
+	api.put(registeredWorker(ns, poolName, podName, testPodUID))
 	s, pods, _ := setupReconcileTest(t, api)
 
 	pod := workerPod(ns, podName, poolName, testPodUID, ip)
@@ -853,7 +941,7 @@ func TestSyncer_DeletedWorkerPool_Errors(t *testing.T) {
 	if _, err := fakeK8s.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{}); err != nil {
 		t.Errorf("get pod: %v, want it left alone", err)
 	}
-	if got := api.get(testPodUID).GetStatus().GetState(); got != ateapipb.WorkerState_WORKER_STATE_ACTIVE {
+	if got := api.get(testPodUID).GetStatus().GetState(); got != ateapi.WorkerState_WORKER_STATE_ACTIVE {
 		t.Errorf("worker state = %v, want ACTIVE", got)
 	}
 }
@@ -899,14 +987,14 @@ func TestSyncer_OrphanedPodsOfDeletedPool_ViaInformer(t *testing.T) {
 	if _, err := fakeK8s.CoreV1().Pods(ns).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create pod: %v", err)
 	}
-	waitForWorker(t, ctx, api, testPodUID, func(w *ateapipb.Worker) bool {
-		return w.GetStatus().GetState() == ateapipb.WorkerState_WORKER_STATE_ACTIVE
+	waitForWorker(t, ctx, api, testPodUID, func(w *ateapi.Worker) bool {
+		return w.GetStatus().GetState() == ateapi.WorkerState_WORKER_STATE_ACTIVE
 	})
 
-	if err := poolClient.ApiV1alpha1().WorkerPools(ns).Delete(ctx, poolName, metav1.DeleteOptions{}); err != nil {
+	if err := poolClient.AteV1().WorkerPools(ns).Delete(ctx, poolName, metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("delete pool: %v", err)
 	}
-	waitForWorker(t, ctx, api, testPodUID, func(w *ateapipb.Worker) bool { return w == nil })
+	waitForWorker(t, ctx, api, testPodUID, func(w *ateapi.Worker) bool { return w == nil })
 
 	if _, err := fakeK8s.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("get pod = %v, want NotFound", err)
@@ -924,21 +1012,21 @@ func TestSyncer_StartWaitsForWorkerPoolCache(t *testing.T) {
 	poolLabels := map[string]string{"foo": "bar"}
 
 	api := newFakeControl()
-	api.put(registeredWorker(ns, poolName, podName, testPodUID, "10.0.0.8"))
+	api.put(registeredWorker(ns, poolName, podName, testPodUID))
 
 	//nolint:staticcheck // NewSimpleClientset is what the informer machinery takes.
 	fakeK8s := fake.NewSimpleClientset(workerPod(ns, podName, poolName, testPodUID, "10.0.0.8"))
-	workerFactory, workerInformer := WorkerPodInformer(fakeK8s)
+	workerFactory, workerInformer := WorkerPodInformer(fakeK8s, "")
 	_, poolFactory, workerPoolInformer := newWorkerPoolInformer(workerPool(ns, poolName, poolLabels))
 
-	NewWorkerPoolSyncer(api, fakeK8s.CoreV1(), fakeK8s.AppsV1(), workerInformer, workerPoolInformer, 2).Start(ctx)
+	NewWorkerPoolSyncer(api, fakeK8s.CoreV1(), fakeK8s.AppsV1(), workerInformer, workerPoolInformer, "", 2).Start(ctx)
 	workerFactory.Start(ctx.Done())
 	workerFactory.WaitForCacheSync(ctx.Done())
 
 	// The pod cache is warm and the pool cache is not. There is no state to wait
 	// for, so this gives the syncer a window to get it wrong in.
 	err := wait.PollUntilContextTimeout(ctx, 20*time.Millisecond, 300*time.Millisecond, true, func(context.Context) (bool, error) {
-		if api.get(testPodUID).GetStatus().GetState() != ateapipb.WorkerState_WORKER_STATE_ACTIVE {
+		if api.get(testPodUID).GetStatus().GetState() != ateapi.WorkerState_WORKER_STATE_ACTIVE {
 			return false, errors.New("worker shut down before the WorkerPool cache synced")
 		}
 		return false, nil
@@ -950,7 +1038,7 @@ func TestSyncer_StartWaitsForWorkerPoolCache(t *testing.T) {
 	// Once the pool cache syncs, the pod is reconciled against the pool, which
 	// copies the pool's labels onto the surviving Worker.
 	poolFactory.Start(ctx.Done())
-	got := waitForWorker(t, ctx, api, testPodUID, func(w *ateapipb.Worker) bool {
+	got := waitForWorker(t, ctx, api, testPodUID, func(w *ateapi.Worker) bool {
 		return w != nil && maps.Equal(w.GetLabels(), poolLabels)
 	})
 	if got == nil {
@@ -1035,8 +1123,8 @@ func TestSyncer_SoftDelete_ViaInformer(t *testing.T) {
 		t.Fatalf("update pod: %v", err)
 	}
 
-	waitForWorker(t, ctx, api, testPodUID, func(w *ateapipb.Worker) bool {
-		return w.GetStatus().GetState() == ateapipb.WorkerState_WORKER_STATE_DRAINING
+	waitForWorker(t, ctx, api, testPodUID, func(w *ateapi.Worker) bool {
+		return w.GetStatus().GetState() == ateapi.WorkerState_WORKER_STATE_DRAINING
 	})
 }
 
@@ -1050,7 +1138,7 @@ func TestSyncer_TerminalPod_DeletesPod(t *testing.T) {
 		t.Run(string(phase), func(t *testing.T) {
 			ctx := context.Background()
 			api := newFakeControl()
-			api.put(registeredWorker(ns, poolName, podName, testPodUID, ip))
+			api.put(registeredWorker(ns, poolName, podName, testPodUID))
 			s, pods, _ := setupReconcileTest(t, api, workerPool(ns, poolName, nil))
 
 			pod := workerPod(ns, podName, poolName, testPodUID, ip)
@@ -1075,7 +1163,7 @@ func TestSyncer_TerminalPod_DeletesPod(t *testing.T) {
 			if got := deletes[0].GetDeleteOptions().Preconditions; got == nil || got.UID == nil || *got.UID != testPodUID {
 				t.Errorf("delete preconditions = %+v, want UID %s", got, testPodUID)
 			}
-			if got := api.get(testPodUID).GetStatus().GetState(); got != ateapipb.WorkerState_WORKER_STATE_DRAINING {
+			if got := api.get(testPodUID).GetStatus().GetState(); got != ateapi.WorkerState_WORKER_STATE_DRAINING {
 				t.Errorf("worker state = %v, want DRAINING", got)
 			}
 		})
@@ -1138,15 +1226,15 @@ func TestSyncer_TerminalPod_ViaInformer(t *testing.T) {
 		t.Fatalf("update pod status: %v", err)
 	}
 
-	waitForWorker(t, ctx, api, testPodUID, func(w *ateapipb.Worker) bool { return w == nil })
+	waitForWorker(t, ctx, api, testPodUID, func(w *ateapi.Worker) bool { return w == nil })
 	if _, err := fakeK8s.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("get pod = %v, want NotFound", err)
 	}
 }
 
 // TestSyncer_PodRecreatedWithNewUID verifies that when a pod is deleted and
-// recreated under the same name, the registry converges to the new pod's UID
-// and IP. A coalesced Delete+Create surfaces as a single update event, which
+// recreated under the same name, the registry converges to the new pod's UID.
+// A coalesced Delete+Create surfaces as a single update event, which
 // enqueues both incarnations' keys, so both are reconciled here.
 func TestSyncer_PodRecreatedWithNewUID(t *testing.T) {
 	ctx := context.Background()
@@ -1177,9 +1265,6 @@ func TestSyncer_PodRecreatedWithNewUID(t *testing.T) {
 	if got == nil {
 		t.Fatal("the recreated pod's worker was not registered")
 	}
-	if want := []string{"10.0.0.8"}; !slices.Equal(got.GetIps(), want) {
-		t.Errorf("worker ips = %q, want %q", got.GetIps(), want)
-	}
 	if got.GetWorkerPodUid() != otherPodUID {
 		t.Errorf("worker pod uid = %q, want %q", got.GetWorkerPodUid(), otherPodUID)
 	}
@@ -1189,26 +1274,30 @@ func TestSyncer_PodRecreatedWithNewUID(t *testing.T) {
 	}
 }
 
-// TestSyncer_DeletePodWithoutIP verifies that deleting a pod that never got an
-// IP (and so was never registered) is a no-op rather than an error, which is
-// what keeps it from error-looping.
-func TestSyncer_DeletePodWithoutIP(t *testing.T) {
+// TestSyncer_DeleteUnscheduledPod verifies that deleting a pod that was never
+// scheduled (and so was never registered) is a no-op rather than an error,
+// which is what keeps it from error-looping.
+func TestSyncer_DeleteUnscheduledPod(t *testing.T) {
 	ctx := context.Background()
 
-	ns, podName, poolName := "ns-syncer-neverip", "worker-noip-1", "pool1"
+	ns, podName, poolName := "ns-syncer-unscheduled", "worker-unscheduled-1", "pool1"
 
 	api := newFakeControl()
 	s, pods, _ := setupReconcileTest(t, api, workerPool(ns, poolName, nil))
 	pod := workerPod(ns, podName, poolName, testPodUID, "")
+	pod.Spec.NodeName = ""
 	key := seedPod(t, pods, pod)
 
 	mustReconcile(t, ctx, s, key)
+	if got := api.names(); len(got) != 0 {
+		t.Fatalf("registry holds %v for an unscheduled pod, want it empty", got)
+	}
 	if err := pods.Delete(pod); err != nil {
 		t.Fatalf("deleting pod: %v", err)
 	}
 
-	// The pod never had an IP so nothing was registered, and the delete path is
-	// an idempotent no-op: no error, so nothing requeues.
+	// The pod was never scheduled so nothing was registered, and the delete
+	// path is an idempotent no-op: no error, so nothing requeues.
 	mustReconcile(t, ctx, s, key)
 	if got := api.names(); len(got) != 0 {
 		t.Errorf("registry holds %v, want it empty", got)
@@ -1247,8 +1336,8 @@ func TestSyncer_PodWithIPButNotReadyIsUnavailable(t *testing.T) {
 			if got == nil {
 				t.Fatalf("worker not registered for a not-Ready pod with an IP; registry holds %v", api.names())
 			}
-			if state := got.GetStatus().GetState(); state != ateapipb.WorkerState_WORKER_STATE_UNAVAILABLE {
-				t.Errorf("state = %v, want %v", state, ateapipb.WorkerState_WORKER_STATE_UNAVAILABLE)
+			if state := got.GetStatus().GetState(); state != ateapi.WorkerState_WORKER_STATE_UNAVAILABLE {
+				t.Errorf("state = %v, want %v", state, ateapi.WorkerState_WORKER_STATE_UNAVAILABLE)
 			}
 		})
 	}
@@ -1267,8 +1356,8 @@ func TestSyncer_DeleteNeverReadyPod(t *testing.T) {
 	key := seedPod(t, pods, pod)
 
 	mustReconcile(t, ctx, s, key)
-	if got := api.get(testPodUID); got.GetStatus().GetState() != ateapipb.WorkerState_WORKER_STATE_UNAVAILABLE {
-		t.Fatalf("worker = %v, want it registered %v", got, ateapipb.WorkerState_WORKER_STATE_UNAVAILABLE)
+	if got := api.get(testPodUID); got.GetStatus().GetState() != ateapi.WorkerState_WORKER_STATE_UNAVAILABLE {
+		t.Fatalf("worker = %v, want it registered %v", got, ateapi.WorkerState_WORKER_STATE_UNAVAILABLE)
 	}
 	if err := pods.Delete(pod); err != nil {
 		t.Fatalf("deleting pod: %v", err)
@@ -1287,22 +1376,16 @@ func TestSyncer_RegisteredPodWithoutIPIsUnavailable(t *testing.T) {
 
 	api := newFakeControl()
 	s, pods, _ := setupReconcileTest(t, api, workerPool(ns, poolName, nil))
-	key := seedPod(t, pods, withWorkerRestarts(workerPod(ns, podName, poolName, testPodUID, "10.0.0.9"), 0))
+	key := seedPod(t, pods, workerPod(ns, podName, poolName, testPodUID, "10.0.0.9"))
 	mustReconcile(t, ctx, s, key)
 
-	if err := pods.Update(withWorkerRestarts(workerPod(ns, podName, poolName, testPodUID, ""), 1)); err != nil {
+	if err := pods.Update(workerPod(ns, podName, poolName, testPodUID, "")); err != nil {
 		t.Fatalf("updating pod: %v", err)
 	}
 	mustReconcile(t, ctx, s, key)
 	got := api.get(testPodUID)
-	if got.GetStatus().GetState() != ateapipb.WorkerState_WORKER_STATE_UNAVAILABLE {
-		t.Errorf("state = %v, want %v", got.GetStatus().GetState(), ateapipb.WorkerState_WORKER_STATE_UNAVAILABLE)
-	}
-	if got.GetEpoch() != 2 {
-		t.Errorf("epoch = %d, want 2", got.GetEpoch())
-	}
-	if want := []string{"10.0.0.9"}; !slices.Equal(got.GetIps(), want) {
-		t.Errorf("ips = %v, want the registered %v kept", got.GetIps(), want)
+	if got.GetStatus().GetState() != ateapi.WorkerState_WORKER_STATE_UNAVAILABLE {
+		t.Errorf("state = %v, want %v", got.GetStatus().GetState(), ateapi.WorkerState_WORKER_STATE_UNAVAILABLE)
 	}
 }
 
@@ -1335,8 +1418,8 @@ func TestSyncer_ReadinessFlapDoesNotDeregister(t *testing.T) {
 	if got == nil {
 		t.Fatalf("worker deregistered on a readiness flap; registry holds %v", api.names())
 	}
-	if state := got.GetStatus().GetState(); state != ateapipb.WorkerState_WORKER_STATE_UNAVAILABLE {
-		t.Errorf("state = %v on a readiness flap, want %v", state, ateapipb.WorkerState_WORKER_STATE_UNAVAILABLE)
+	if state := got.GetStatus().GetState(); state != ateapi.WorkerState_WORKER_STATE_UNAVAILABLE {
+		t.Errorf("state = %v on a readiness flap, want %v", state, ateapi.WorkerState_WORKER_STATE_UNAVAILABLE)
 	}
 
 	if err := pods.Update(pod); err != nil {
@@ -1344,15 +1427,16 @@ func TestSyncer_ReadinessFlapDoesNotDeregister(t *testing.T) {
 	}
 	mustReconcile(t, ctx, s, key)
 	got = api.get(testPodUID)
-	if state := got.GetStatus().GetState(); state != ateapipb.WorkerState_WORKER_STATE_ACTIVE {
-		t.Errorf("state = %v once Ready again, want %v", state, ateapipb.WorkerState_WORKER_STATE_ACTIVE)
+	if state := got.GetStatus().GetState(); state != ateapi.WorkerState_WORKER_STATE_ACTIVE {
+		t.Errorf("state = %v once Ready again, want %v", state, ateapi.WorkerState_WORKER_STATE_ACTIVE)
 	}
 }
 
 // The syncer builds its requests from pod and pool state, so a request the API
 // rejects as invalid would be resent verbatim on every retry. INVALID_ARGUMENT
 // is therefore dropped, while every other code — including the UNAVAILABLE a
-// transport failure surfaces as — requeues.
+// transport failure surfaces as — requeues. A call that hangs times out and
+// requeues too.
 func TestSyncer_ReconcileErrorsAreClassified(t *testing.T) {
 	ctx := context.Background()
 	ns, podName, poolName := "ns-syncer-classify", "worker-classify-1", "pool1"
@@ -1360,30 +1444,44 @@ func TestSyncer_ReconcileErrorsAreClassified(t *testing.T) {
 	tests := []struct {
 		name         string
 		code         codes.Code
+		hang         bool
 		wantRequeues int
 	}{
 		{name: "invalid argument is dropped", code: codes.InvalidArgument, wantRequeues: 0},
 		{name: "unavailable requeues", code: codes.Unavailable, wantRequeues: 1},
+		{name: "hung call times out and requeues", hang: true, wantRequeues: 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			api := newFakeControl()
-			api.setCreateHook(func(*ateapipb.Worker) error {
-				return status.Error(tc.code, "rejected")
-			})
-			s, pods, _ := setupReconcileTest(t, api, workerPool(ns, poolName, nil))
-			key := seedPod(t, pods, workerPod(ns, podName, poolName, testPodUID, "10.0.0.9"))
+			synctest.Test(t, func(t *testing.T) {
+				api := newFakeControl()
+				api.setCreateHook(func(ctx context.Context, _ *ateapi.Worker) error {
+					if !tc.hang {
+						return status.Error(tc.code, "rejected")
+					}
+					select {
+					case <-ctx.Done():
+						return status.FromContextError(ctx.Err()).Err()
+					case <-time.After(time.Hour):
+						t.Error("CreateWorker was not canceled within an hour")
+						return status.Error(codes.Unavailable, "gave up")
+					}
+				})
+				s, pods, _ := setupReconcileTest(t, api, workerPool(ns, poolName, nil))
+				defer s.queue.ShutDown()
+				key := seedPod(t, pods, workerPod(ns, podName, poolName, testPodUID, "10.0.0.9"))
 
-			s.queue.Add(key)
-			if !s.processNextWorkItem(ctx) {
-				t.Fatal("processNextWorkItem reported the queue was shut down")
-			}
-			if got := s.queue.NumRequeues(key); got != tc.wantRequeues {
-				t.Errorf("queue requeues = %d, want %d", got, tc.wantRequeues)
-			}
-			if got := api.names(); len(got) != 0 {
-				t.Errorf("registry holds %v, want nothing written for a rejected create", got)
-			}
+				s.queue.Add(key)
+				if !s.processNextWorkItem(ctx) {
+					t.Fatal("processNextWorkItem reported the queue was shut down")
+				}
+				if got := s.queue.NumRequeues(key); got != tc.wantRequeues {
+					t.Errorf("queue requeues = %d, want %d", got, tc.wantRequeues)
+				}
+				if got := api.names(); len(got) != 0 {
+					t.Errorf("registry holds %v, want nothing written for a rejected create", got)
+				}
+			})
 		})
 	}
 }

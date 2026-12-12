@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,6 +22,9 @@ import (
 	"slices"
 	"time"
 
+	"github.com/google/uuid"
+
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/scheduling"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/internal/apierror"
@@ -31,7 +34,8 @@ import (
 	"go.ate.dev/substrate/internal/proto/ateletpb"
 	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/internal/volume"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -49,11 +53,12 @@ type restoreTelemetry struct {
 // ResumeActor executes the workflow to resume a suspended actor. Idempotent:
 // a re-entered workflow fast-forwards past the steps a previous attempt
 // completed, deriving progress from the persisted actor alone.
-func (w *ActorWorkflow) ResumeActor(ctx context.Context, actorRef resources.ActorRef) (_ *ateapipb.Actor, resumed bool, err error) {
+// Fails with ABORTED if the actor does not match precondition.
+func (w *ActorWorkflow) ResumeActor(ctx context.Context, actorRef resources.ActorRef, precondition store.Precondition) (_ *ateapi.Actor, resumed bool, err error) {
 	ctx = preview.ContextWithOptIn(ctx)
 	start := time.Now()
-	var actor *ateapipb.Actor
-	var actorTemplate *ateapipb.ActorTemplate
+	var actor *ateapi.Actor
+	var actorTemplate *ateapi.ActorTemplate
 	var tele restoreTelemetry
 	var wasRunning bool
 
@@ -73,11 +78,17 @@ func (w *ActorWorkflow) ResumeActor(ctx context.Context, actorRef resources.Acto
 	// Read before taking the distributed lease so that hot-path checks do not
 	// upsert and delete a PostgreSQL lease row. Any state that needs work is read
 	// again under the lease below.
-	actor, err = w.store.GetActor(ctx, actorRef)
+	// actor stays nil until the guards match, so a refused call does not label
+	// its metric with another actor's template and pool.
+	observed, err := w.store.GetActor(ctx, actorRef)
 	if err != nil {
 		return nil, false, err
 	}
-	if wasRunning = actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_RUNNING; wasRunning {
+	if err = checkActorPreconditions(actorRef, precondition, observed); err != nil {
+		return nil, false, err
+	}
+	actor = observed
+	if wasRunning = actor.GetStatus().GetState() == ateapi.ActorState_ACTOR_STATE_RUNNING; wasRunning {
 		return actor, false, nil
 	}
 
@@ -87,65 +98,72 @@ func (w *ActorWorkflow) ResumeActor(ctx context.Context, actorRef resources.Acto
 	}
 	defer lease.Close()
 
-	actor, actorTemplate, err = w.loadActorForResume(leaseCtx, actorRef)
+	actor, actorTemplate, err = w.loadActorForResume(leaseCtx, actorRef, precondition)
 	if err != nil {
 		return nil, false, err
 	}
-	if wasRunning = actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_RUNNING; wasRunning {
+	if wasRunning = actor.GetStatus().GetState() == ateapi.ActorState_ACTOR_STATE_RUNNING; wasRunning {
 		return actor, false, nil
 	}
-	var created *ateapipb.Actor
-	if created, err = w.ensureVolumesCreated(leaseCtx, actorRef, actor, actorTemplate); err != nil {
+	var created *ateapi.Actor
+	var volumes []actorVolume
+	if created, volumes, err = w.ensureVolumesCreated(leaseCtx, actorRef, actor, actorTemplate); err != nil {
 		return nil, false, err
 	}
 	actor = created
-	var worker *ateapipb.Worker
-	var assigned *ateapipb.Actor
-	assigned, worker, err = w.ensureWorkerAssigned(leaseCtx, actorRef, actor, actorTemplate)
+	var worker *ateapi.Worker
+	var assigned *ateapi.Actor
+	assigned, worker, err = w.ensureWorkerAssigned(leaseCtx, actorRef, actor, actorTemplate, precondition)
 	if err != nil && shouldDetachFromNode(actor, err) {
-		var detached *ateapipb.Actor
-		if detached, err = w.detachFromFullNode(leaseCtx, actorRef, actor, actorTemplate, err); err != nil {
+		var detached *ateapi.Actor
+		if detached, err = w.detachFromFullNode(leaseCtx, actorRef, actor, actorTemplate, err, precondition); err != nil {
 			return nil, false, err
 		}
 		actor = detached
-		assigned, worker, err = w.ensureWorkerAssigned(leaseCtx, actorRef, actor, actorTemplate)
+		assigned, worker, err = w.ensureWorkerAssigned(leaseCtx, actorRef, actor, actorTemplate, precondition)
 	}
 	if err != nil {
 		return nil, false, err
 	}
 	actor = assigned
-	volumePublishContexts, err := w.ensureVolumesAttached(leaseCtx, actor, worker, actorTemplate)
+	volumePublishContexts, err := w.ensureVolumesAttached(leaseCtx, actor, volumes, worker, actorTemplate)
 	if err != nil {
 		return nil, false, err
 	}
-	if tele, err = w.ensureAteletRestored(leaseCtx, actorRef, actor, actorTemplate, volumePublishContexts); err != nil {
+	var workerEpoch int64
+	var activationUID string
+	if tele, workerEpoch, activationUID, err = w.ensureAteletRestored(leaseCtx, actorRef, actor, actorTemplate, volumes, volumePublishContexts); err != nil {
 		return nil, false, err
 	}
-	var running *ateapipb.Actor
-	if running, err = w.finalizeRunning(leaseCtx, actorRef); err != nil {
+	var running *ateapi.Actor
+	if running, err = w.finalizeRunning(leaseCtx, actorRef, workerEpoch, activationUID); err != nil {
 		return nil, false, err
 	}
 	actor = running
 	return actor, true, nil
 }
 
-// loadActorForResume fetches the current actor record and its template.
-func (w *ActorWorkflow) loadActorForResume(ctx context.Context, actorRef resources.ActorRef) (_ *ateapipb.Actor, _ *ateapipb.ActorTemplate, err error) {
+// loadActorForResume fetches the current actor record, checks it against
+// precondition, and fetches its template.
+func (w *ActorWorkflow) loadActorForResume(ctx context.Context, actorRef resources.ActorRef, precondition store.Precondition) (_ *ateapi.Actor, _ *ateapi.ActorTemplate, err error) {
 	ctx, done := stepSpan(ctx, "LoadActorForResume")
 	defer func() { err = done(err) }()
 
 	actor, err := w.store.GetActor(ctx, actorRef)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil, apierror.NotFound("Actor %s not found", actorRef)
+			return nil, nil, apierror.NotFound("Actor %s not found", actorRef).WithCause(err)
 		}
 		return nil, nil, fmt.Errorf("while getting actor from DB: %w", err)
+	}
+	if err := checkActorPreconditions(actorRef, precondition, actor); err != nil {
+		return nil, nil, err
 	}
 
 	// If the actor is already running, there is no pending restore to prepare
 	// for. Short-circuit immediately to avoid an unnecessary template read on
 	// the hot resume path.
-	if actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_RUNNING {
+	if actor.GetStatus().GetState() == ateapi.ActorState_ACTOR_STATE_RUNNING {
 		return actor, nil, nil
 	}
 
@@ -156,23 +174,18 @@ func (w *ActorWorkflow) loadActorForResume(ctx context.Context, actorRef resourc
 	return actor, actorTemplate, nil
 }
 
-// checkSnapshotURI fails with DataLoss when the URI of snapshotToResume does
-// not parse. A local restore also names the snapshot's upload, so its URI
-// must parse too.
-func checkSnapshotURI(actorRef resources.ActorRef, actor *ateapipb.Actor) error {
-	snap := snapshotToResume(actor.GetStatus())
-	if snap == nil {
-		return nil
-	}
-	if _, err := resources.ParseSnapshotURI(snap.GetDurableSnapshot().GetObject().GetSnapshotUri()); err != nil {
-		return apierror.DataLoss("Actor %s snapshot %s: %v", actorRef, snap.GetUuid(), err)
+// checkSnapshotUpload fails with DataLoss when snapshotToResume records no
+// upload. A local restore also names the snapshot's upload.
+func checkSnapshotUpload(actorRef resources.ActorRef, actor *ateapi.Actor) error {
+	if snap := snapshotToResume(actor.GetStatus()); snap != nil && snap.GetDurableSnapshot() == nil {
+		return apierror.DataLoss("Actor %s snapshot %s records no upload", actorRef, snap.GetUuid())
 	}
 	return nil
 }
 
 // templateReplaced reports whether snap was captured under a different
 // ActorTemplate than tmpl. An unstamped snapshot is treated as matching.
-func templateReplaced(snap *ateapipb.Snapshot, tmpl *ateapipb.ActorTemplate) bool {
+func templateReplaced(snap *ateapi.Snapshot, tmpl *ateapi.ActorTemplate) bool {
 	capturedUnder := snap.GetActorTemplateUid()
 	return capturedUnder != "" && capturedUnder != tmpl.GetMetadata().GetUid()
 }
@@ -182,79 +195,99 @@ func templateReplaced(snap *ateapipb.Snapshot, tmpl *ateapipb.ActorTemplate) boo
 // every actor created from it, so atelet may serve its files from the
 // node-local cache; the actor's own is replaced by its next suspend, so
 // never, and so is one whose owner is not recorded.
-func snapshotSharing(owner ateapipb.SnapshotOwner) ateletpb.SnapshotSharing {
-	if owner == ateapipb.SnapshotOwner_SNAPSHOT_OWNER_TAG {
+func snapshotSharing(owner ateapi.SnapshotOwner) ateletpb.SnapshotSharing {
+	if owner == ateapi.SnapshotOwner_SNAPSHOT_OWNER_TAG {
 		return ateletpb.SnapshotSharing_SNAPSHOT_SHARING_SHARED
 	}
 	return ateletpb.SnapshotSharing_SNAPSHOT_SHARING_PRIVATE
 }
 
-// ensureVolumesCreated provisions any actor volumes that have no storage
-// volume ID yet, persisting the resulting volume state (even when creation
-// partially failed, so progress is not lost) and returning the stored copy.
-// An actor being deleted gets no new volumes.
-func (w *ActorWorkflow) ensureVolumesCreated(ctx context.Context, actorRef resources.ActorRef, actor *ateapipb.Actor, actorTemplate *ateapipb.ActorTemplate) (_ *ateapipb.Actor, err error) {
+// ensureVolumesCreated provisions the actor's external volumes that are not
+// provisioned yet and returns the stored actor with its volumes. An actor
+// being deleted gets no new volumes.
+//
+// Each volume gets an ExternalVolume, which the actor references before the
+// volume is created, and the created volume is then recorded on it. So a
+// volume the actor does not reference has no storage.
+func (w *ActorWorkflow) ensureVolumesCreated(ctx context.Context, actorRef resources.ActorRef, actor *ateapi.Actor, actorTemplate *ateapi.ActorTemplate) (_ *ateapi.Actor, _ []actorVolume, err error) {
 	ctx, done := stepSpan(ctx, "CreateVolumes")
 	defer func() { err = done(err) }()
 
-	pending := slices.ContainsFunc(actor.GetStatus().GetExternalVolumes().GetVolumes(), func(vol *ateapipb.ExternalVolumeStatus) bool {
-		return vol.GetStorageVolumeId() == ""
-	})
-	if !pending {
-		markSkipped(ctx, "no volumes awaiting creation")
-		return actor, nil
+	volumes, err := resolveActorVolumes(ctx, w.store, actor)
+	if err != nil {
+		return nil, nil, err
 	}
-	if st := actor.GetStatus().GetState(); st == ateapipb.ActorState_ACTOR_STATE_DELETING {
-		return nil, apierror.FailedPrecondition("cannot create volumes for Actor %s in state %s", actorRef, st)
+	if !slices.ContainsFunc(volumes, func(vol actorVolume) bool { return vol.csi == nil }) {
+		markSkipped(ctx, "no volumes awaiting creation")
+		return actor, volumes, nil
+	}
+	if st := actor.GetStatus().GetState(); st == ateapi.ActorState_ACTOR_STATE_DELETING {
+		return nil, nil, apierror.FailedPrecondition("cannot create volumes for Actor %s in state %s", actorRef, st)
 	}
 
-	volumes, createErr := createActorVolumes(ctx, w.pluginRegistry, w.storageClassLister, actor.GetMetadata().GetUid(), actorTemplate, actor.GetStatus().GetExternalVolumes().GetVolumes())
-	// createActorVolumes reports the state it got to even when it fails, so both
-	// paths persist the same field.
-	updatePrecondition := store.PreconditionFrom(actor)
-	persistVolumes := func(toUpdate *ateapipb.Actor) error {
-		toUpdate.Status.ExternalVolumes = externalVolumesStatus(volumes)
-		return nil
-	}
-	if createErr != nil {
-		// Even if volume creation failed, we still want to persist any updated volume state.
-		if _, updateErr := w.store.UpdateActor(ctx, actorRef, updatePrecondition, persistVolumes); updateErr != nil {
-			slog.ErrorContext(ctx, "failed to update actor volumes on volume creation failure in resume", slog.Any("error", updateErr))
+	unrecorded := slices.ContainsFunc(actor.GetStatus().GetExternalVolumes(), func(vol *ateapi.ActorExternalVolume) bool {
+		return vol.GetExternalVolume() == nil
+	})
+	if unrecorded {
+		recorded, err := recordActorVolumes(ctx, w.store, actor)
+		if err != nil {
+			return nil, nil, err
 		}
-		return nil, createErr
-	}
-	storedActor, updateErr := w.store.UpdateActor(ctx, actorRef, updatePrecondition, persistVolumes)
-	if updateErr != nil {
-		if errors.Is(updateErr, store.ErrVersionConflict) {
-			return nil, apierror.Aborted("concurrent update conflict, please retry")
+		precondition := store.PreconditionFrom(actor)
+		stored, err := w.store.UpdateActor(ctx, actorRef, precondition, func(toUpdate *ateapi.Actor) error {
+			toUpdate.Status.ExternalVolumes = recorded
+			return nil
+		})
+		if err != nil {
+			// The actor is read again because the store behind the workflow
+			// maps the write's errors, so they do not say whether the actor
+			// is gone.
+			current, getErr := w.store.GetActor(ctx, actorRef)
+			if errors.Is(getErr, store.ErrNotFound) || (getErr == nil && current.GetMetadata().GetUid() != actor.GetMetadata().GetUid()) {
+				// The actor was deleted since it was read, which takes losing
+				// its lease. Nothing would delete the records just created
+				// for it, and they would block DeleteAtespace.
+				//
+				// TODO(#1637): this is best effort. A crash before it still
+				// leaves the records. Revisit once an ExternalVolume is tied
+				// to its actor in the store.
+				deleteUnprovisionedRecords(ctx, w.store, actor)
+			}
+			return nil, nil, fmt.Errorf("while updating actor volumes: %w", actorWriteError(actorRef, precondition.UID, err))
 		}
-		return nil, fmt.Errorf("while updating actor after volume creation: %w", updateErr)
+		actor = stored
 	}
-	return storedActor, nil
+
+	volumes, err = provisionActorVolumes(ctx, w.pluginRegistry, w.store, w.store, actor, actorTemplate)
+	if err != nil {
+		return nil, nil, err
+	}
+	return actor, volumes, nil
 }
 
 // ensureWorkerAssigned assigns a worker and leaves the actor RESUMING.
 // Re-entry validates the recorded assignment before reuse.
-// Version conflicts re-read the actor before retrying.
-func (w *ActorWorkflow) ensureWorkerAssigned(ctx context.Context, actorRef resources.ActorRef, actor *ateapipb.Actor, actorTemplate *ateapipb.ActorTemplate) (_ *ateapipb.Actor, _ *ateapipb.Worker, err error) {
+// Version conflicts re-read the actor before retrying, unless the caller
+// passed a version guard.
+func (w *ActorWorkflow) ensureWorkerAssigned(ctx context.Context, actorRef resources.ActorRef, actor *ateapi.Actor, actorTemplate *ateapi.ActorTemplate, precondition store.Precondition) (_ *ateapi.Actor, _ *ateapi.Worker, err error) {
 	ctx, done := stepSpan(ctx, "AssignWorker")
 	defer func() { err = done(err) }()
 
 	switch actor.GetStatus().GetState() {
-	case ateapipb.ActorState_ACTOR_STATE_RESUMING:
+	case ateapi.ActorState_ACTOR_STATE_RESUMING:
 		worker, err := w.validateAssignedWorker(ctx, actorRef, actor, actorTemplate)
 		if err != nil {
 			return nil, nil, err
 		}
 		markSkipped(ctx, "actor already RESUMING with a valid worker assignment")
 		return actor, worker, nil
-	case ateapipb.ActorState_ACTOR_STATE_SUSPENDED:
+	case ateapi.ActorState_ACTOR_STATE_SUSPENDED:
 	default:
-		return nil, nil, apierror.FailedPrecondition("AssignWorker prerequisite not met for Actor: %s (got: %v, want %s)", actorRef, actor.GetStatus().GetState(), ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
+		return nil, nil, apierror.FailedPrecondition("AssignWorker prerequisite not met for Actor: %s (got: %v, want %s)", actorRef, actor.GetStatus().GetState(), ateapi.ActorState_ACTOR_STATE_SUSPENDED)
 	}
 
-	var assignedActor *ateapipb.Actor
-	var assignedWorker *ateapipb.Worker
+	var assignedActor *ateapi.Actor
+	var assignedWorker *ateapi.Worker
 	// ctxErr marks the loop ending between attempts, where no attempt ran and
 	// so none recorded.
 	var ctxErr error
@@ -270,7 +303,7 @@ func (w *ActorWorkflow) ensureWorkerAssigned(ctx context.Context, actorRef resou
 			return false, err
 		}
 		attemptStart := time.Now()
-		attemptActor, attemptWorker, attemptErr := w.assignWorkerAttempt(ctx, actorRef, actor, actorTemplate)
+		attemptActor, attemptWorker, attemptErr := w.assignWorkerAttempt(ctx, actorRef, actor, actorTemplate, precondition)
 		lastAttempt = time.Since(attemptStart)
 		attempted = true
 		if attemptErr == nil {
@@ -310,7 +343,8 @@ func (w *ActorWorkflow) ensureWorkerAssigned(ctx context.Context, actorRef resou
 		w.recordExhaustedAssignment(ctx, lastAttempt, actor, err)
 		return nil, nil, err
 	default:
-		// assignWorkerAttempt recorded this one itself.
+		// assignWorkerAttempt recorded this outcome, or skipped it on a
+		// precondition failure.
 		return nil, nil, err
 	}
 }
@@ -328,39 +362,27 @@ var assignmentBackoff = wait.Backoff{
 
 // recordExhaustedAssignment writes the one record of an assignment loop that
 // ended without assigning. No worker was assigned, so no pool is named.
-func (w *ActorWorkflow) recordExhaustedAssignment(ctx context.Context, elapsed time.Duration, actor *ateapipb.Actor, err error) {
+func (w *ActorWorkflow) recordExhaustedAssignment(ctx context.Context, elapsed time.Duration, actor *ateapi.Actor, err error) {
 	w.instruments.recordSchedulerAssignment(ctx, elapsed, ateattr.SchedulerOutcomeError, "", "", snapshotSandboxClass(actor), err)
 }
 
 // validateAssignedWorker checks a RESUMING actor's persisted assignment
-// against the current worker record. Every invalid outcome crashes the actor:
-// a RESUMING actor whose worker vanished, drained, was reassigned, or is no
-// longer eligible can never make progress on its own. A worker that is only
-// unavailable is reported as UNAVAILABLE for the caller to retry.
-func (w *ActorWorkflow) validateAssignedWorker(ctx context.Context, actorRef resources.ActorRef, actor *ateapipb.Actor, actorTemplate *ateapipb.ActorTemplate) (*ateapipb.Worker, error) {
-	assignment := actor.GetStatus().GetWorkerAssignment()
-	if assignment == nil {
-		slog.ErrorContext(ctx, "expected a worker assignment on a RESUMING actor, found none")
-
-		// Crash the actor if its worker assignment is missing. We should never be in this state.
-		if cerr := crashActor(ctx, w.store, actorRef, ateattr.OperationResume, crashMessageWorkerAssignmentMissing); cerr != nil {
-			return nil, cerr
-		}
-		return nil, apierror.Aborted("actor %s crashed", actorRef)
+// against the current worker record. It crashes an actor whose worker drained
+// or is no longer eligible, since such an actor can never make progress on its
+// own. A worker that is only unavailable is reported as UNAVAILABLE for the
+// caller to retry. A worker that is gone, or no longer holds the actor, is
+// reported as ABORTED: a writer that took over under a lease this resume lost
+// has already moved the actor on.
+func (w *ActorWorkflow) validateAssignedWorker(ctx context.Context, actorRef resources.ActorRef, actor *ateapi.Actor, actorTemplate *ateapi.ActorTemplate) (*ateapi.Worker, error) {
+	workerName := actor.GetStatus().GetWorkerAssignment().GetWorker().GetName()
+	worker, err := w.store.GetWorker(ctx, workerName)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, apierror.Aborted("worker %s of actor %s is gone", workerName, actorRef).WithCause(err)
 	}
-
-	worker, err := w.store.GetWorker(ctx, assignment.GetWorker().GetName())
 	if err != nil {
-		// Crash the actor if it was assigned to a deleted pod.
-		if errors.Is(err, store.ErrNotFound) {
-			if cerr := crashActor(ctx, w.store, actorRef, ateattr.OperationResume, crashMessageWorkerGone); cerr != nil {
-				return nil, cerr
-			}
-			return nil, apierror.Aborted("actor %s crashed", actorRef)
-		}
 		return nil, fmt.Errorf("failed to get already assigned worker for actor %w", err)
 	}
-	if worker.GetStatus().GetState() == ateapipb.WorkerState_WORKER_STATE_DRAINING {
+	if worker.GetStatus().GetState() == ateapi.WorkerState_WORKER_STATE_DRAINING {
 		slog.InfoContext(ctx, "Assigned worker is draining; crashing actor",
 			slog.String("actor", actorRef.String()),
 			slog.String("worker", worker.GetWorkerNamespace()+"/"+worker.GetWorkerPod()))
@@ -370,76 +392,37 @@ func (w *ActorWorkflow) validateAssignedWorker(ctx context.Context, actorRef res
 		return nil, apierror.Aborted("actor %s crashed", actorRef.String())
 	}
 	// An unavailable worker may come back with its Actors intact. If its worker
-	// restarted instead, the raised epoch has this Actor crashed for it.
-	if worker.GetStatus().GetState() == ateapipb.WorkerState_WORKER_STATE_UNAVAILABLE {
+	// process restarted instead, a retried resume restores this Actor on the
+	// new process.
+	if worker.GetStatus().GetState() == ateapi.WorkerState_WORKER_STATE_UNAVAILABLE {
 		return nil, apierror.Unavailable("worker %s assigned to actor %s is unavailable", worker.GetMetadata().GetName(), actorRef)
 	}
-	// Verify the worker is still hosting this Actor.
+	if !scheduling.Registered(worker) {
+		return nil, apierror.Unavailable("worker %s assigned to actor %s has not finished registering", worker.GetMetadata().GetName(), actorRef)
+	}
+	// The actor names a worker only while that worker holds its assignment,
+	// so a missing assignment means a writer that took over after this resume
+	// lost its lease has moved the actor since it was read. Restoring it then
+	// would start a sandbox no worker assignment books, and crashing it would
+	// crash whatever the actor is now.
 	hosted, err := workerHostsActor(ctx, w.store, worker.GetMetadata().GetName(), actor.GetMetadata().GetUid())
 	if err != nil {
 		return nil, err
 	}
 	if !hosted {
-		slog.ErrorContext(ctx, "crashing actor because its assigned worker no longer hosts it",
-			slog.String("worker", worker.GetWorkerPod()))
-		if cerr := crashActor(ctx, w.store, actorRef, ateattr.OperationResume, crashMessageWorkerReassigned); cerr != nil {
-			return nil, fmt.Errorf("while crashing actor: %w", cerr)
-		}
-		return nil, apierror.Aborted("actor %s crashed", actorRef)
+		return nil, apierror.Aborted("actor %s has moved off worker %s since it was read", actorRef, worker.GetMetadata().GetName())
 	}
 	constraints := schedulingConstraints(actor, actorTemplate)
-	if !w.appliesWithFallback(worker, constraints, canRelaxRuntime(actor, constraints)) {
+	if !w.scheduler.Applies(worker, constraints) {
 		slog.ErrorContext(ctx, "crashing actor because previously assigned worker is not eligible anymore")
-		// If that worker's pool is no longer eligible (e.g. the actor's
-		// worker_selector was updated after the failed attempt), release it back
-		// to the free pool instead of leaving it claimed forever — nothing else
-		// reclaims a healthy worker whose actor moved on to a different pool.
-		if _, err := w.store.ReleaseActorFromWorker(ctx, worker.GetMetadata().GetName(), actor.GetMetadata().GetUid()); err != nil {
-			return nil, fmt.Errorf("while releasing stale worker assignment: %w", err)
-		}
+		// The crash releases the worker, e.g. one whose pool the actor's
+		// worker_selector no longer matches after the failed attempt.
 		if cerr := crashActor(ctx, w.store, actorRef, ateattr.OperationResume, crashMessageWorkerIneligible); cerr != nil {
 			return nil, fmt.Errorf("while crashing actor: %w", cerr)
 		}
 		return nil, apierror.Aborted("actor %s crashed", actorRef)
 	}
 	return worker, nil
-}
-
-// admittedResources is what an assignment books against its worker, or nil
-// when the actor declared no limits and so reserves nothing.
-func admittedResources(constraints scheduling.Constraints) *ateapipb.Resources {
-	return constraints.Limits
-}
-
-// workerHoldingStaleClaim recovers a claim written before the Actor update.
-// It releases the claim if the Worker is no longer eligible.
-func (w *ActorWorkflow) workerHoldingStaleClaim(ctx context.Context, actor *ateapipb.Actor, constraints scheduling.Constraints, relaxable bool) (*ateapipb.Worker, error) {
-	actorUID := actor.GetMetadata().GetUid()
-	workerName, err := w.store.FindWorkerHostingActor(ctx, actorUID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("while looking for a worker already hosting actor %q: %w", actorUID, err)
-	}
-	worker, err := w.store.GetWorker(ctx, workerName)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil // the worker went away with its claim
-		}
-		return nil, fmt.Errorf("while reading worker %q holding a stale claim: %w", workerName, err)
-	}
-
-	// The Actor's allocation makes HasRoom unsuitable for an existing claim.
-	if worker.GetNodeName() != "" && w.appliesWithFallback(worker, constraints, relaxable) {
-		return worker, nil
-	}
-
-	_, err = w.store.ReleaseActorFromWorker(ctx, workerName, actorUID)
-	if err != nil {
-		return nil, fmt.Errorf("while releasing stale claim on worker %q: %w", workerName, err)
-	}
-	return nil, nil
 }
 
 // schedulerRecordable excludes the two errors the assignment loop retries
@@ -454,10 +437,11 @@ func schedulerRecordable(err error) bool {
 // and persisting RESUMING with the assignment. On a version conflict it
 // re-reads the actor: if the fresh copy can still be resumed the refreshed
 // actor is returned along with the conflict so the caller retries with clean
-// inputs; any other status aborts the resume.
-func (w *ActorWorkflow) assignWorkerAttempt(ctx context.Context, actorRef resources.ActorRef, actor *ateapipb.Actor, actorTemplate *ateapipb.ActorTemplate) (_ *ateapipb.Actor, _ *ateapipb.Worker, err error) {
+// inputs; any other status aborts the resume. Under the caller's version guard
+// the conflict aborts the resume instead.
+func (w *ActorWorkflow) assignWorkerAttempt(ctx context.Context, actorRef resources.ActorRef, actor *ateapi.Actor, actorTemplate *ateapi.ActorTemplate, precondition store.Precondition) (_ *ateapi.Actor, _ *ateapi.Worker, err error) {
 	// Checked before a worker is claimed.
-	if err := checkSnapshotURI(actorRef, actor); err != nil {
+	if err := checkSnapshotUpload(actorRef, actor); err != nil {
 		return nil, nil, err
 	}
 	start := time.Now()
@@ -465,94 +449,111 @@ func (w *ActorWorkflow) assignWorkerAttempt(ctx context.Context, actorRef resour
 	poolNamespace := ""
 	pool := ""
 	class := ""
+	record := true
 	defer func() {
-		if schedulerRecordable(err) {
+		// Do not record scheduling errors for actors that can be detached from
+		// a node. Scheduling of those will be retried, so we don't want to
+		// double count.
+		if record && schedulerRecordable(err) && !shouldDetachFromNode(actor, err) {
 			w.instruments.recordSchedulerAssignment(ctx, time.Since(start), outcome, poolNamespace, pool, class, err)
 		}
 	}()
 
 	constraints := schedulingConstraints(actor, actorTemplate)
-	snapRuntime := constraints.RequiredRuntime
+	snapRuntime := constraints.SnapshotRuntime
 	class = constraints.SandboxClass
-	relaxable := canRelaxRuntime(actor, constraints)
 
-	assignedWorker, err := w.workerHoldingStaleClaim(ctx, actor, constraints, relaxable)
+	placement, err := w.scheduler.Schedule(ctx, constraints)
 	if err != nil {
+		// Return FailedPrecondition only when we fail to schedule an actor
+		// that could resume on any node, but doesn't fit any of them.
+		// Scheduling failures for pinned actors will be retried, so we
+		// return ResourceExhausted in that case.
+		if errors.Is(err, scheduling.ErrDoesNotFit) && len(constraints.RequiredNodes) == 0 {
+			return nil, nil, apierror.FailedPrecondition("%w", errActorDoesNotFit).WithCause(err)
+		}
+		if errors.Is(err, scheduling.ErrNoCapacity) {
+			outcome = ateattr.SchedulerOutcomeNoCapacity
+			return nil, nil, apierror.ResourceExhausted("%w", errNoWorkerRoom).WithCause(err)
+		}
 		return nil, nil, err
 	}
-	if assignedWorker == nil {
-		pickedWorker, err := w.scheduler.Schedule(ctx, constraints)
-		if errors.Is(err, scheduling.ErrNoCapacity) && relaxable {
-			constraints.RequiredRuntime = hardware.Requirement{}
-			pickedWorker, err = w.scheduler.Schedule(ctx, constraints)
-		}
-		if err != nil {
-			if errors.Is(err, scheduling.ErrNoCapacity) {
-				outcome = ateattr.SchedulerOutcomeNoCapacity
-				return nil, nil, apierror.ResourceExhausted("%w", errNoWorkerRoom)
-			}
-			return nil, nil, err
-		}
-
-		assignedWorker = pickedWorker
-		slog.InfoContext(ctx, "Picked worker", slog.Any("worker", pickedWorker.String()))
-	} else if relaxable && !snapRuntime.WorkerMatches(assignedWorker.GetStatus()) {
-		// The stale claim only passed the relaxed check, so bind under it:
-		// admit asks the same question again under the row lock.
-		constraints.RequiredRuntime = hardware.Requirement{}
-	}
+	assignedWorker := placement.Worker
+	slog.InfoContext(ctx, "Picked worker", slog.Any("worker", assignedWorker.String()))
 
 	if assignedWorker.GetNodeName() == "" {
 		return nil, nil, apierror.FailedPrecondition("worker %s has no node name", assignedWorker.GetMetadata().GetName())
 	}
 
-	assignment := &ateapipb.ActorAssignment{
-		Actor: &ateapipb.ObjectRef{
+	assignment := &ateapi.ActorAssignment{
+		Actor: &ateapi.ObjectRef{
 			Atespace: actor.GetMetadata().GetAtespace(),
 			Name:     actor.GetMetadata().GetName(),
 		},
 		ActorUid: actor.GetMetadata().GetUid(),
-		// Record what this claim reserves so release returns the same amount.
-		Resources: admittedResources(constraints),
 	}
+	// Record what this claim books so release returns the same amount. It
+	// includes the overhead the cached Worker reports, which admit checks
+	// again under the row lock.
+	assignment.Resources = placement.Booking
 
 	// The candidate came from a watch-fed cache, so it may already be full or no
 	// longer eligible. The store re-asks under the Worker's row lock, where the
 	// answer holds until the bind commits, so nothing here needs a fresh read
 	// and two claims for the last place cannot both be admitted.
+	//
+	// admit holds the bind to the tier Schedule picked the worker at. A worker
+	// that lost the snapshot's runtime since the cache saw it fails admit, and
+	// the retry schedules again.
+	atPicked := constraints
+	atPicked.MinFidelity = placement.Fidelity
 	// The bind evaluates the fresh row; record the assignment from the same view.
 	bound := assignedWorker
-	admit := func(fresh *ateapipb.Worker) error {
-		if !w.scheduler.Applies(fresh, constraints) || !w.scheduler.HasRoom(fresh, constraints) {
+	admit := func(fresh *ateapi.Worker) error {
+		if !w.scheduler.Applies(fresh, atPicked) || !w.scheduler.HasRoom(fresh, constraints) {
+			return errWorkerFilledUp
+		}
+		// The Worker re-registered with a different overhead since the cache
+		// saw it. Rare, and the retry reads the new one.
+		if got, _ := scheduling.Booking(fresh, constraints); !proto.Equal(got, placement.Booking) {
 			return errWorkerFilledUp
 		}
 		bound = fresh
 		return nil
 	}
-	if err := w.store.BindActorToWorker(ctx, assignedWorker.GetMetadata().GetName(), assignment, admit); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			w.workerCache.Forget(assignedWorker.GetMetadata().GetName())
-			return nil, nil, fmt.Errorf("selected worker disappeared before claim: %w", store.ErrVersionConflict)
-		}
-		// errWorkerFilledUp leaves the cache alone: it reports no room for
-		// this actor's size, so forgetting the worker would hide it from
-		// every smaller actor until the next watch event or relist.
-		return nil, nil, err
-	}
-
-	newAssignment := workerAssignmentFrom(bound, snapRuntime)
-	// The cached Worker may predate a raised epoch; the bind read it under the
-	// Worker's row lock.
-	newAssignment.WorkerEpoch = assignment.GetWorkerEpoch()
-	storedActor, err := w.store.UpdateActor(ctx, actorRef, store.PreconditionFrom(actor), func(toUpdate *ateapipb.Actor) error {
-		toUpdate.Status.State = ateapipb.ActorState_ACTOR_STATE_RESUMING
+	// The Actor is updated in the bind's transaction, so a bind whose Actor
+	// changed since it was read fails the precondition and leaves no
+	// assignment behind.
+	storedActor, err := w.store.BindActorToWorker(ctx, assignedWorker.GetMetadata().GetName(), assignment, admit, actorRef, store.PreconditionFrom(actor), func(toUpdate *ateapi.Actor) error {
+		newAssignment := workerAssignmentFrom(bound, snapRuntime)
+		toUpdate.Status.State = ateapi.ActorState_ACTOR_STATE_RESUMING
 		toUpdate.Status.WorkerAssignment = newAssignment
 		toUpdate.Status.AssignedNode = newAssignment.GetNodeName()
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrWorkerNotFound) {
+			w.workerCache.Forget(assignedWorker.GetMetadata().GetName())
+			return nil, nil, fmt.Errorf("selected worker disappeared before claim: %w", store.ErrVersionConflict)
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil, apierror.NotFound("Actor %s not found", actorRef).WithCause(err)
+		}
+		// errWorkerFilledUp leaves the cache alone: it reports no room for
+		// this actor's size, or an overhead the cache hasn't seen yet, so
+		// forgetting the worker would hide it from every smaller actor until
+		// the next watch event or relist.
 		if !errors.Is(err, store.ErrVersionConflict) {
-			return nil, nil, err
+			if errors.Is(err, store.ErrUIDConflict) {
+				record = false
+			}
+			return nil, nil, actorWriteError(actorRef, actor.GetMetadata().GetUid(), err)
+		}
+		// The caller's version guard was checked against actor, so never retry
+		// against a version written since.
+		if precondition.Version != 0 {
+			record = false
+			return nil, nil, apierror.Aborted("Actor %s changed during the resume, please retry", actorRef).WithCause(err)
 		}
 		// refresh the version of actor to avoid always failure in rest retries.
 		fresh, gerr := w.store.GetActor(ctx, actorRef)
@@ -560,8 +561,14 @@ func (w *ActorWorkflow) assignWorkerAttempt(ctx context.Context, actorRef resour
 			slog.WarnContext(ctx, "Failed to refresh actor after assignment conflict", slog.Any("err", gerr))
 			return nil, nil, err
 		}
+		// The template and the caller's uid guard were checked against the
+		// actor read under the lease, so never retry against a recreated one.
+		if fresh.GetMetadata().GetUid() != actor.GetMetadata().GetUid() {
+			record = false
+			return nil, nil, actorUIDConflictError(actorRef, actor.GetMetadata().GetUid(), store.ErrUIDConflict)
+		}
 		switch fresh.GetStatus().GetState() {
-		case ateapipb.ActorState_ACTOR_STATE_SUSPENDED:
+		case ateapi.ActorState_ACTOR_STATE_SUSPENDED:
 			slog.InfoContext(ctx, "Retrying assignment due to actor version conflict", slog.Any("actor", actorRef))
 			return fresh, nil, err
 		default:
@@ -580,19 +587,24 @@ func (w *ActorWorkflow) assignWorkerAttempt(ctx context.Context, actorRef resour
 // constraints.
 var errNoWorkerRoom = errors.New("no worker has room for the actor")
 
+// errActorDoesNotFit reports that the Actor would not fit any eligible worker
+// even if that worker were empty. Retrying succeeds only once a larger worker
+// is active.
+var errActorDoesNotFit = errors.New("the actor is larger than every eligible worker")
+
 // errWorkerFilledUp reports that the Worker the scheduler picked would not take
 // the Actor once the store asked under its row lock. Retryable: the next
 // attempt re-runs scheduling.
 var errWorkerFilledUp = errors.New("picked worker no longer has room")
 
-func workerAssignmentFrom(w *ateapipb.Worker, snapRuntime hardware.Requirement) *ateapipb.WorkerAssignment {
-	return &ateapipb.WorkerAssignment{
-		Worker:          &ateapipb.ObjectRef{Name: w.GetMetadata().GetName()},
+func workerAssignmentFrom(w *ateapi.Worker, snapRuntime hardware.Requirement) *ateapi.WorkerAssignment {
+	return &ateapi.WorkerAssignment{
+		Worker:          &ateapi.ObjectRef{Name: w.GetMetadata().GetName()},
 		WorkerNamespace: w.GetWorkerNamespace(),
 		WorkerPool:      w.GetWorkerPool(),
 		WorkerPod:       w.GetWorkerPod(),
 		WorkerPodUid:    w.GetWorkerPodUid(),
-		WorkerPodIps:    slices.Clone(w.GetIps()),
+		WorkerPodIps:    slices.Clone(w.GetStatus().GetIps()),
 		NodeName:        w.GetNodeName(),
 		WorkerSpiffeId:  w.GetWorkerSpiffeId(),
 		// The runtime the actor is started or restored under. Snapshots taken
@@ -604,7 +616,7 @@ func workerAssignmentFrom(w *ateapipb.Worker, snapRuntime hardware.Requirement) 
 
 // toAteletSandboxRuntime converts the control plane's ActorSandboxRuntime to
 // atelet's, which it mirrors field for field.
-func toAteletSandboxRuntime(in *ateapipb.ActorSandboxRuntime) *ateletpb.ActorSandboxRuntime {
+func toAteletSandboxRuntime(in *ateapi.ActorSandboxRuntime) *ateletpb.ActorSandboxRuntime {
 	if in == nil {
 		return nil
 	}
@@ -618,18 +630,24 @@ func toAteletSandboxRuntime(in *ateapipb.ActorSandboxRuntime) *ateletpb.ActorSan
 	return out
 }
 
-func schedulingConstraints(actor *ateapipb.Actor, tmpl *ateapipb.ActorTemplate) scheduling.Constraints {
+func schedulingConstraints(actor *ateapi.Actor, tmpl *ateapi.ActorTemplate) scheduling.Constraints {
 	snap := snapshotToResume(actor.GetStatus())
 	var requiredNodes []string
 	if node := actor.GetStatus().GetAssignedNode(); node != "" {
 		requiredNodes = []string{node}
 	}
+	required := requiredSnapshotRuntime(snap, tmpl)
 	c := scheduling.Constraints{
-		SandboxClass:    snap.GetSandboxRuntime().GetSandboxClass(),
-		RequiredRuntime: hardware.NewRequirement(requiredSnapshotRuntime(snap, tmpl)),
-		ActorSelector:   labels.SelectorFromSet(labels.Set(actor.GetWorkerSelector().GetMatchLabels())),
-		RequiredNodes:   requiredNodes,
-		Limits:          tmpl.GetResources().GetLimits(),
+		SandboxClass:         snap.GetSandboxRuntime().GetSandboxClass(),
+		SnapshotRuntime:      hardware.NewRequirement(required),
+		MinFidelity:          ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		RequiredCapabilities: scheduling.NewCapabilityRequirement(snap.GetCapabilities().GetRequired()),
+		ActorSelector:        labels.SelectorFromSet(labels.Set(actor.GetWorkerSelector().GetMatchLabels())),
+		RequiredNodes:        requiredNodes,
+		Limits:               tmpl.GetResources().GetLimits(),
+	}
+	if canRelaxRuntime(actor, snap, required) {
+		c.MinFidelity = ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS
 	}
 	if sel := tmpl.GetWorkerSelector(); sel != nil {
 		c.TemplateSelector = labels.SelectorFromSet(labels.Set(sel.GetMatchLabels()))
@@ -640,9 +658,9 @@ func schedulingConstraints(actor *ateapipb.Actor, tmpl *ateapipb.ActorTemplate) 
 // snapshotToResume returns the snapshot ResumeActor restores from: the latest
 // one that is local or has a completed durable copy (a tag borrowed at
 // creation included), or nil when the actor has none and cold-boots.
-func snapshotToResume(status *ateapipb.ActorStatus) *ateapipb.Snapshot {
-	return latestSnapshot(status, func(s *ateapipb.Snapshot) bool {
-		return s.GetLocality() != "" || s.GetDurableSnapshot().GetStatus() == ateapipb.SnapshotStorageStatus_SNAPSHOT_STORAGE_STATUS_COMPLETED
+func snapshotToResume(status *ateapi.ActorStatus) *ateapi.Snapshot {
+	return latestSnapshot(status, func(s *ateapi.Snapshot) bool {
+		return s.GetLocality() != "" || s.GetDurableSnapshot().GetState() == ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
 	})
 }
 
@@ -650,60 +668,54 @@ func snapshotToResume(status *ateapipb.ActorStatus) *ateapipb.Snapshot {
 // when the actor has none and cold-boots. Unlike requiredSnapshotRuntime it
 // does not depend on fidelity: a worker of another class cannot read the
 // snapshot's files even for a volumes-only restore.
-func snapshotSandboxClass(actor *ateapipb.Actor) string {
+func snapshotSandboxClass(actor *ateapi.Actor) string {
 	return snapshotToResume(actor.GetStatus()).GetSandboxRuntime().GetSandboxClass()
 }
 
 // requiredSnapshotRuntime returns the ActorSandboxRuntime stamped on snap, the
 // snapshotToResume, when the resume restores its memory state, or nil when it
 // does not (cold boot, ROOTFS or VOLUMES fidelity, or replaced template).
-func requiredSnapshotRuntime(snap *ateapipb.Snapshot, tmpl *ateapipb.ActorTemplate) *ateapipb.ActorSandboxRuntime {
-	if snap.GetFidelity() != ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY || templateReplaced(snap, tmpl) {
+func requiredSnapshotRuntime(snap *ateapi.Snapshot, tmpl *ateapi.ActorTemplate) *ateapi.ActorSandboxRuntime {
+	if snap.GetFidelity() != ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY || templateReplaced(snap, tmpl) {
 		return nil
 	}
 	return snap.GetSandboxRuntime()
 }
 
-// canRelaxRuntime reports whether scheduling may drop its runtime requirement.
-func canRelaxRuntime(actor *ateapipb.Actor, constraints scheduling.Constraints) bool {
-	if constraints.RequiredRuntime.Runtime() == nil {
+// canRelaxRuntime reports whether scheduling may accept a worker that
+// restores snap without its memory state.
+func canRelaxRuntime(actor *ateapi.Actor, snap *ateapi.Snapshot, required *ateapi.ActorSandboxRuntime) bool {
+	if required == nil {
 		return false
 	}
 	status := actor.GetStatus()
 	// A pinned actor detaches first, so a compatible worker elsewhere can keep
 	// its memory state.
-	if status.GetState() == ateapipb.ActorState_ACTOR_STATE_SUSPENDED && status.GetAssignedNode() != "" {
+	if status.GetState() == ateapi.ActorState_ACTOR_STATE_SUSPENDED && status.GetAssignedNode() != "" {
 		return false
 	}
-	snap := snapshotToResume(status)
 	if snap.GetLocality() == "" {
 		return true
 	}
-	return snap.GetDurableSnapshot().GetStatus() == ateapipb.SnapshotStorageStatus_SNAPSHOT_STORAGE_STATUS_COMPLETED
-}
-
-// appliesWithFallback reports whether worker satisfies constraints, or — when
-// relaxable — satisfies constraints with RequiredRuntime relaxed.
-func (w *ActorWorkflow) appliesWithFallback(worker *ateapipb.Worker, constraints scheduling.Constraints, relaxable bool) bool {
-	relaxed := constraints
-	relaxed.RequiredRuntime = hardware.Requirement{}
-	if !w.scheduler.Applies(worker, relaxed) {
-		return false
+	// Its node was deleted, so it restores from its upload, as a durable
+	// snapshot does.
+	if localElsewhere(snap, status.GetAssignedNode()) {
+		return true
 	}
-	return relaxable || constraints.RequiredRuntime.WorkerMatches(worker.GetStatus())
+	return snap.GetDurableSnapshot().GetState() == ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
 }
 
 // ensureVolumesAttached attaches the actor's mounted external volumes to the
 // assigned worker's node and returns each driver's attachment metadata by
 // volume name, for the Restore call that follows. Every volume must be
-// provisioned with a storage volume ID; otherwise nothing is attached.
+// provisioned; otherwise nothing is attached.
 // Attachment is idempotent, so a re-entered workflow safely runs it again.
 // TODO replace re-execution with a proper check on the volumes' attach state.
-func (w *ActorWorkflow) ensureVolumesAttached(ctx context.Context, actor *ateapipb.Actor, worker *ateapipb.Worker, actorTemplate *ateapipb.ActorTemplate) (_ map[string]map[string]string, err error) {
+func (w *ActorWorkflow) ensureVolumesAttached(ctx context.Context, actor *ateapi.Actor, volumes []actorVolume, worker *ateapi.Worker, actorTemplate *ateapi.ActorTemplate) (_ map[string]map[string]string, err error) {
 	ctx, done := stepSpan(ctx, "AttachVolumes")
 	defer func() { err = done(err) }()
 
-	if len(actor.GetStatus().GetExternalVolumes().GetVolumes()) > 0 && !preview.IsEnabled(preview.GateExternalVolumes) {
+	if len(actor.GetStatus().GetExternalVolumes()) > 0 && !w.gates.IsEnabled(preview.GateExternalVolumes) {
 		return nil, fmt.Errorf("external volumes are not supported unless the ExternalVolumes preview gate is enabled")
 	}
 
@@ -712,8 +724,7 @@ func (w *ActorWorkflow) ensureVolumesAttached(ctx context.Context, actor *ateapi
 		return nil, fmt.Errorf("assigned worker has no node name")
 	}
 
-	ref := &ateapipb.ObjectRef{Atespace: actor.GetMetadata().GetAtespace(), Name: actor.GetMetadata().GetName()}
-	volumes := getMountedActorVolumes(ctx, ref, actor.GetStatus().GetExternalVolumes().GetVolumes(), actorTemplate)
+	volumes = getMountedActorVolumes(ctx, volumes, actorTemplate)
 	// Check every volume before attaching any, so a bad one cannot leave the
 	// ones before it published.
 	if err := checkVolumesAttachable(volumes); err != nil {
@@ -721,28 +732,32 @@ func (w *ActorWorkflow) ensureVolumesAttached(ctx context.Context, actor *ateapi
 	}
 	volumePublishContexts := make(map[string]map[string]string)
 	for _, vol := range volumes {
-		slog.InfoContext(ctx, "Attaching volume to node", slog.String("volume_id", vol.GetStorageVolumeId()), slog.String("node", node))
-		plugin, err := w.pluginRegistry.GetPlugin(ctx, vol.GetVolumeType())
+		slog.InfoContext(ctx, "Attaching volume to node", slog.String("volume_id", vol.csi.GetVolumeId()), slog.String("node", node))
+		plugin, release, err := w.pluginRegistry.GetPlugin(ctx, vol.csi.GetDriverName())
 		if err != nil {
-			return nil, fmt.Errorf("failed to get volume plugin for %q: %w", vol.GetVolumeType(), err)
+			return nil, fmt.Errorf("failed to get volume plugin for %q: %w", vol.csi.GetDriverName(), err)
 		}
-		resp, err := plugin.AttachVolume(ctx, volume.AttachVolumeRequest{VolumeID: vol.GetStorageVolumeId(), Node: node})
+		resp, err := callAttachVolume(ctx, plugin, release, volume.AttachVolumeRequest{
+			VolumeID:     vol.csi.GetVolumeId(),
+			Node:         node,
+			MountOptions: vol.csi.GetMountOptions(),
+		})
 		if err != nil {
-			return nil, fmt.Errorf("failed to attach volume %q to node %q: %w", vol.GetStorageVolumeId(), node, err)
+			return nil, fmt.Errorf("failed to attach volume %q to node %q: %w", vol.csi.GetVolumeId(), node, err)
 		}
 		if len(resp.PublishContext) > 0 {
-			volumePublishContexts[vol.GetName()] = resp.PublishContext
+			volumePublishContexts[vol.name] = resp.PublishContext
 		}
 	}
 	return volumePublishContexts, nil
 }
 
-// checkVolumesAttachable returns FailedPrecondition unless every volume has a
-// storage volume ID.
-func checkVolumesAttachable(volumes []*ateapipb.ExternalVolumeStatus) error {
+// checkVolumesAttachable returns FailedPrecondition unless every volume is
+// provisioned.
+func checkVolumesAttachable(volumes []actorVolume) error {
 	for _, vol := range volumes {
-		if vol.GetStorageVolumeId() == "" {
-			return apierror.FailedPrecondition("volume %q has no storage volume ID to attach", vol.GetName())
+		if vol.csi == nil {
+			return apierror.FailedPrecondition("volume %q is not provisioned and cannot be attached", vol.name)
 		}
 	}
 	return nil
@@ -750,30 +765,27 @@ func checkVolumesAttachable(volumes []*ateapipb.ExternalVolumeStatus) error {
 
 // ensureAteletRestored brings the workload up on the assigned worker:
 // restoring snapshotToResume, or cold-booting from the template spec when the
-// actor has no snapshot. This is the atelet reentrancy seam (#372): the
-// request is keyed by the actor UID and
-// the worker pod UID, so a re-entered workflow re-sends the same semantic
-// request; once atelet's Restore/Run are idempotent on those keys this step
-// becomes fully reentrant with no changes here.
-func (w *ActorWorkflow) ensureAteletRestored(ctx context.Context, actorRef resources.ActorRef, actor *ateapipb.Actor, actorTemplate *ateapipb.ActorTemplate, volumePublishContexts map[string]map[string]string) (tele restoreTelemetry, err error) {
+// actor has no snapshot. Each call starts a new activation, including when a
+// workflow re-enters after losing the previous call's response.
+func (w *ActorWorkflow) ensureAteletRestored(ctx context.Context, actorRef resources.ActorRef, actor *ateapi.Actor, actorTemplate *ateapi.ActorTemplate, volumes []actorVolume, volumePublishContexts map[string]map[string]string) (tele restoreTelemetry, workerEpoch int64, activationUID string, err error) {
 	ctx, done := stepSpan(ctx, "CallAteletRestore")
 	defer func() { err = done(err) }()
 
 	// A re-entered resume skips assignWorkerAttempt, which checks this too.
-	if err := checkSnapshotURI(actorRef, actor); err != nil {
-		return tele, err
+	if err := checkSnapshotUpload(actorRef, actor); err != nil {
+		return tele, 0, "", err
 	}
 
 	assignment := actor.GetStatus().GetWorkerAssignment()
 	ateletConn, err := w.dialer.DialForAteletOnNode(assignment.GetNodeName())
 	if err != nil {
-		return tele, err
+		return tele, 0, "", err
 	}
 	client := ateletpb.NewAteletClient(ateletConn)
 
-	workloadSpec, err := workloadSpecFromActorTemplate(actorTemplate, actor, volumePublishContexts)
+	workloadSpec, err := workloadSpecFromActorTemplate(actorTemplate, volumes, volumePublishContexts)
 	if err != nil {
-		return tele, err
+		return tele, 0, "", err
 	}
 	egressGateway := w.egressGateway()
 
@@ -786,6 +798,7 @@ func (w *ActorWorkflow) ensureAteletRestored(ctx context.Context, actorRef resou
 	// The assignment is what the next checkpoint is stamped from, so it is also
 	// what decides how this restore runs.
 	sandboxRuntime := toAteletSandboxRuntime(assignment.GetSandboxRuntime())
+	activationUID = uuid.NewString()
 
 	// New actor without any existing snapshots to restore from.
 	if snap == nil {
@@ -793,6 +806,7 @@ func (w *ActorWorkflow) ensureAteletRestored(ctx context.Context, actorRef resou
 		tele.SnapshotKind = ateattr.SnapshotKindBoot
 
 		req := &ateletpb.RunRequest{
+			ActivationUid:         activationUID,
 			WorkerPodUid:          assignment.GetWorkerPodUid(),
 			Atespace:              actor.GetMetadata().GetAtespace(),
 			ActorName:             actor.GetMetadata().GetName(),
@@ -804,15 +818,16 @@ func (w *ActorWorkflow) ensureAteletRestored(ctx context.Context, actorRef resou
 			EgressGateway:         egressGateway,
 			Resources:             actorResources,
 		}
-		if _, err = client.Run(ctx, req); err != nil {
-			return tele, handleAteletError(ctx, w.store, actorRef, ateattr.OperationResume, "Run", false, err)
+		resp, err := client.Run(ctx, req)
+		if err != nil {
+			return tele, 0, "", handleAteletError(ctx, w.store, actorRef, ateattr.OperationResume, "Run", false, err)
 		}
-		return tele, nil
+		return tele, resp.GetWorkerEpoch(), activationUID, nil
 	}
 
 	slog.InfoContext(ctx, "Actor has snapshot; Restoring from snapshot", slog.String("snapshot_uuid", snap.GetUuid()))
 	tele.SnapshotKind = ateattr.SnapshotKindLatest
-	if snap.GetLocality() != "" {
+	if snap.GetLocality() != "" && snap.GetLocality() == assignment.GetNodeName() {
 		tele.SnapshotKind = ateattr.SnapshotKindLocal
 	}
 
@@ -832,6 +847,7 @@ func (w *ActorWorkflow) ensureAteletRestored(ctx context.Context, actorRef resou
 	}
 	tele.WireFidelity = ateattr.SnapshotFidelityValue(fidelity)
 	req := &ateletpb.RestoreRequest{
+		ActivationUid:         activationUID,
 		WorkerPodUid:          assignment.GetWorkerPodUid(),
 		Atespace:              actor.GetMetadata().GetAtespace(),
 		ActorName:             actor.GetMetadata().GetName(),
@@ -857,16 +873,24 @@ func (w *ActorWorkflow) ensureAteletRestored(ctx context.Context, actorRef resou
 		EgressGateway:  egressGateway,
 		Resources:      actorResources,
 	}
-	if _, err = client.Restore(ctx, req); err != nil {
-		return tele, handleAteletError(ctx, w.store, actorRef, ateattr.OperationResume, "Restore", false, err)
+	resp, err := client.Restore(ctx, req)
+	if err != nil {
+		// The snapshot's node is gone, and atelet found no upload of it.
+		if ctx.Err() == nil && status.Code(err) == codes.NotFound && localElsewhere(snap, assignment.GetNodeName()) {
+			slog.LogAttrs(ctx, slog.LevelError, "Setting Actor to crashed due to Atelet error",
+				append(ateattr.ActorRefLogAttrs(actorRef), slog.Any("err", err))...)
+			message := fmt.Sprintf("%s: %s", crashMessageLocalSnapshotNodeGone, ateletCrashMessage("Restore", err))
+			return tele, 0, "", crashActorAndFail(ctx, w.store, actorRef, ateattr.OperationResume, message)
+		}
+		return tele, 0, "", handleAteletError(ctx, w.store, actorRef, ateattr.OperationResume, "Restore", false, err)
 	}
-	return tele, nil
+	return tele, resp.GetWorkerEpoch(), activationUID, nil
 }
 
 // logRuntimeFallback records a resume that restores without memory state
 // because the assigned worker does not run the runtime the snapshot's memory
 // state was captured under.
-func logRuntimeFallback(ctx context.Context, actorRef resources.ActorRef, assignment *ateapipb.WorkerAssignment, required *ateapipb.ActorSandboxRuntime) {
+func logRuntimeFallback(ctx context.Context, actorRef resources.ActorRef, assignment *ateapi.WorkerAssignment, required *ateapi.ActorSandboxRuntime) {
 	slog.WarnContext(ctx, "Assigned worker cannot restore the snapshot's runtime; restoring without memory state",
 		slog.String("actor", actorRef.String()),
 		slog.String("worker", assignment.GetWorkerPod()),
@@ -881,8 +905,16 @@ func (w *ActorWorkflow) egressGateway() *ateletpb.EgressGateway {
 	return &ateletpb.EgressGateway{Address: w.egressGatewayAddress}
 }
 
-// finalizeRunning re-reads the actor for a fresh version and commits RUNNING.
-func (w *ActorWorkflow) finalizeRunning(ctx context.Context, actorRef resources.ActorRef) (_ *ateapipb.Actor, err error) {
+// finalizeRunning re-reads the actor for a fresh version and commits RUNNING,
+// stamped with the worker process's epoch and the actor's activation UUID.
+//
+// The worker process registered that epoch, with its pod IPs, before it took
+// the workload. If it is still the Worker's registered epoch, the Actor is
+// stamped with it and with those IPs, which a resume bound before the process
+// started did not carry. If a later epoch is registered, that process has exited and taken
+// the sandbox with it, so RUNNING is not committed: the error is Unavailable,
+// and the retried resume restores the Actor on the current process.
+func (w *ActorWorkflow) finalizeRunning(ctx context.Context, actorRef resources.ActorRef, workerEpoch int64, activationUID string) (_ *ateapi.Actor, err error) {
 	ctx, done := stepSpan(ctx, "FinalizeRunning")
 	defer func() { err = done(err) }()
 
@@ -891,16 +923,62 @@ func (w *ActorWorkflow) finalizeRunning(ctx context.Context, actorRef resources.
 		return nil, err
 	}
 
-	storedActor, err := w.store.UpdateActor(ctx, actorRef, store.PreconditionFrom(latestActor), func(toUpdate *ateapipb.Actor) error {
-		toUpdate.Status.State = ateapipb.ActorState_ACTOR_STATE_RUNNING
+	workerName := latestActor.GetStatus().GetWorkerAssignment().GetWorker().GetName()
+	worker, err := w.store.GetWorker(ctx, workerName)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, apierror.Aborted("worker %s of actor %s is gone", workerName, actorRef).WithCause(err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("while getting worker %s: %w", workerName, err)
+	}
+	switch registered := worker.GetStatus().GetRegisteredEpoch(); {
+	case workerEpoch < registered:
+		slog.WarnContext(ctx, "Worker process that ran the actor has been replaced; restoring it again",
+			slog.String("worker", workerName),
+			slog.Int64("worker_epoch", workerEpoch),
+			slog.Int64("registered_epoch", registered))
+		return nil, apierror.Unavailable("worker %s restarted while actor %s was being restored, please retry", workerName, actorRef)
+	case workerEpoch > registered:
+		return nil, apierror.Internal("worker %s reported epoch %d, above its registered epoch %d", workerName, workerEpoch, registered)
+	}
+
+	storedActor, err := w.store.UpdateActor(ctx, actorRef, store.PreconditionFrom(latestActor), func(toUpdate *ateapi.Actor) error {
+		toUpdate.Status.State = ateapi.ActorState_ACTOR_STATE_RUNNING
+		toUpdate.Status.WorkerAssignment.WorkerEpoch = workerEpoch
+		toUpdate.Status.WorkerAssignment.ActorActivationUid = activationUID
+		toUpdate.Status.WorkerAssignment.WorkerPodIps = slices.Clone(worker.GetStatus().GetIps())
+		// The workload already runs, so a record that can't take the upload
+		// doesn't hold the actor in RESUMING. The next suspend prunes the entry.
+		if err := recordRestoredUpload(ctx, toUpdate.Status); err != nil {
+			slog.WarnContext(ctx, "Restored a snapshot from its upload but could not record the upload",
+				slog.Any("actor", actorRef), slog.Any("err", err))
+		}
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, store.ErrVersionConflict) {
-			return nil, apierror.Aborted("concurrent update conflict, please retry")
-		}
-		return nil, err
+		return nil, actorWriteError(actorRef, latestActor.GetMetadata().GetUid(), err)
 	}
 	logActorStateChanged(ctx, storedActor, ateattr.OperationResume)
 	return storedActor, nil
+}
+
+// recordRestoredUpload records the upload of a snapshot that resume restored
+// on another node after its own node was deleted. The restore proved the
+// upload complete, and the deleted node no longer holds a copy. On an error
+// it leaves status unchanged.
+func recordRestoredUpload(ctx context.Context, status *ateapi.ActorStatus) error {
+	snap := snapshotToResume(status)
+	if !localElsewhere(snap, status.GetAssignedNode()) {
+		return nil
+	}
+	node := snap.GetLocality()
+	if err := applyLatestDurable(ctx, status, &ateapi.SnapshotReport{
+		Uuid:       snap.GetUuid(),
+		Generation: snap.GetGeneration(),
+		Fidelity:   snap.GetFidelity(),
+		Object:     snap.GetDurableSnapshot().GetObject(),
+	}); err != nil {
+		return err
+	}
+	return applyDetach(status, node, snap.GetGeneration())
 }

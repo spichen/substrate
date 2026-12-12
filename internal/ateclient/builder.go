@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,10 +24,11 @@ import (
 	"strings"
 	"sync"
 
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/clustertrustbundle"
+	"go.ate.dev/substrate/internal/grpclb"
 	"go.ate.dev/substrate/internal/installdefaults"
 	"go.ate.dev/substrate/internal/portforward"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -106,20 +107,13 @@ const (
 
 // Client wraps the gRPC ControlClient and ensures the port-forward connection is closed when done.
 type Client struct {
-	ateapipb.ControlClient
+	ateapi.ControlClient
 	conn           *grpc.ClientConn
 	cancel         func()
 	tracerProvider *sdktrace.TracerProvider
 }
 
 // Close closes the underlying gRPC connection and stops the port-forwarder.
-
-// roundRobinServiceConfig spreads RPCs over every address the resolver returns.
-// ateapi is a headless Service, so that is one address per replica, and gRPC's
-// default of pick_first would send an entire client's traffic to whichever one
-// it connected to first. internal/ateapiauth dials with the same policy.
-const roundRobinServiceConfig = `{"loadBalancingConfig": [{"round_robin":{}}]}`
-
 func (c *Client) Close() {
 	if c.tracerProvider != nil {
 		// Best practice to ensure clean provider shutdown, even though we skip exporters for clients.
@@ -136,8 +130,8 @@ func (c *Client) Close() {
 // WorkerService returns a WorkerService client on the same connection. Only
 // atelet is permitted to call WorkerService; this exists so tests can check
 // that other callers are rejected.
-func (c *Client) WorkerService() ateapipb.WorkerServiceClient {
-	return ateapipb.NewWorkerServiceClient(c.conn)
+func (c *Client) WorkerService() ateapi.WorkerServiceClient {
+	return ateapi.NewWorkerServiceClient(c.conn)
 }
 
 // NewClient creates a new Ate API client. If endpoint is empty, it automatically
@@ -184,7 +178,7 @@ func dialDirect(ctx context.Context, kubeconfigPath, k8sContext, endpoint, token
 
 	// Verify the server before attaching the bearer token below: the token
 	// must never be sent over an unauthenticated channel.
-	tlsCfg, err := serverTLSConfig(ctx, clientset)
+	tlsCfg, err := serverTLSConfig(ctx, clientset, apiServerName())
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +186,10 @@ func dialDirect(ctx context.Context, kubeconfigPath, k8sContext, endpoint, token
 	var opts []grpc.DialOption
 	opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
 	opts = append(opts, grpc.WithStatsHandler(otelgrpc.NewClientHandler()))
-	opts = append(opts, grpc.WithDefaultServiceConfig(roundRobinServiceConfig))
+	// ateapi is a headless Service, so the resolver returns one address per
+	// replica, and pick_first would send all of this client's RPCs to one of
+	// them. internal/ateapiauth dials with the same policy.
+	opts = append(opts, grpc.WithDefaultServiceConfig(grpclb.RoundRobinServiceConfig))
 	tokenOpt, err := bearerTokenDialOption(ctx, clientset, tokenFile)
 	if err != nil {
 		return nil, err
@@ -209,7 +206,7 @@ func dialDirect(ctx context.Context, kubeconfigPath, k8sContext, endpoint, token
 		return nil, fmt.Errorf("failed to dial manual endpoint: %w", err)
 	}
 	return &Client{
-		ControlClient: ateapipb.NewControlClient(conn),
+		ControlClient: ateapi.NewControlClient(conn),
 		conn:          conn,
 		cancel:        func() {},
 	}, nil
@@ -246,7 +243,7 @@ func dialPortForward(ctx context.Context, kubeconfigPath, k8sContext, tokenFile 
 	}
 	localEndpoint := fmt.Sprintf("127.0.0.1:%d", localPort)
 
-	tlsCfg, err := serverTLSConfig(ctx, clientset)
+	tlsCfg, err := serverTLSConfig(ctx, clientset, apiServerName())
 	if err != nil {
 		stopForward()
 		return nil, err
@@ -274,13 +271,15 @@ func dialPortForward(ctx context.Context, kubeconfigPath, k8sContext, tokenFile 
 	}
 
 	return &Client{
-		ControlClient: ateapipb.NewControlClient(conn),
+		ControlClient: ateapi.NewControlClient(conn),
 		conn:          conn,
 		cancel:        stopForward,
 	}, nil
 }
 
-func serverTLSConfig(ctx context.Context, clientset kubernetes.Interface) (*tls.Config, error) {
+// serverTLSConfig verifies a Service's servicedns serving certificate for
+// serverName.
+func serverTLSConfig(ctx context.Context, clientset kubernetes.Interface, serverName string) (*tls.Config, error) {
 	bundles, err := clustertrustbundle.NewClient(clientset, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to discover ClusterTrustBundle API: %w", err)
@@ -310,7 +309,7 @@ func serverTLSConfig(ctx context.Context, clientset kubernetes.Interface) (*tls.
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13,
 		RootCAs:    pool,
-		ServerName: apiServerName(),
+		ServerName: serverName,
 	}, nil
 }
 

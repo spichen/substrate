@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -47,7 +47,7 @@ var CustomResponseNameMatchesMethod = Rule{
 func checkCustomResponseName(r model.Resource) []Finding {
 	var findings []Finding
 	for _, rpc := range r.Methods {
-		if _, ok := standardVerbPrefix(rpc.Name); ok {
+		if _, ok := standardVerbPrefix(rpc.Name); ok && !isQualifiedList(rpc.Name, r.Message) {
 			continue
 		}
 		if got, want := rpc.OutputName.Name(), rpc.Name+"Response"; got != want {
@@ -76,14 +76,35 @@ func checkSubresourceNaming(r model.Resource) []Finding {
 // standardVerbPrefix returns the standard verb methodName starts with, if
 // it's followed by another word. For example, "Get" for
 // "GetActorEgressPolicy", but nothing for "Getaway".
-func standardVerbPrefix(methodName protoreflect.Name) (verb, bool) {
-	for _, v := range standardVerbs {
+func standardVerbPrefix(methodName protoreflect.Name) (model.Verb, bool) {
+	for _, v := range model.StandardVerbs {
 		rest, ok := strings.CutPrefix(string(methodName), string(v))
 		if r, _ := utf8.DecodeRuneInString(rest); ok && unicode.IsUpper(r) {
 			return v, true
 		}
 	}
 	return "", false
+}
+
+// isQualifiedList reports whether methodName is List, then a qualifier, then
+// the plural of resource, a top-level resource. For example,
+// ListUsableExternalVolumes. Such a method lists the resource in a way the
+// standard List cannot, and follows the custom method rules (style guide
+// section #4). A subresource has none, since a qualifier would read as a
+// parent.
+func isQualifiedList(methodName protoreflect.Name, resource model.Message) bool {
+	if len(resource.ResourceAnnotation.Parents) > 0 {
+		return false
+	}
+	rest, ok := strings.CutPrefix(string(methodName), string(model.VerbList))
+	if !ok {
+		return false
+	}
+	qualifier, ok := strings.CutSuffix(rest, model.ResourceNameFor(model.VerbList, resource))
+	if r, _ := utf8.DecodeRuneInString(qualifier); !ok || !unicode.IsUpper(r) {
+		return false
+	}
+	return true
 }
 
 var EnumZeroValueUnspecified = Rule{

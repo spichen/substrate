@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright 2026 Google LLC
+# Copyright 2026 The Agent Substrate Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -80,7 +80,7 @@ docker info >/dev/null 2>&1 || {
 
 kubectl get deployment atenet-router -n ate-system >/dev/null 2>&1 || {
   echo "ERROR: substrate is not deployed on ${CLUSTER_NAME}. Run:" >&2
-  echo "  hack/install-ate.sh deploy ate-system --credential-provider='{\"name\":\"k8s.io\"}' --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/benchmarking/sa/benchmark-runner" >&2
+  echo "  go run ./cmd/ate-setup deploy ate-system --credential-provider='{\"name\":\"k8s.io\"}' --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/benchmarking/sa/benchmark-runner" >&2
   exit 1
 }
 
@@ -104,12 +104,10 @@ echo "      atespace:             ${ATESPACE}"
 echo "      dest:                 ${DEST}"
 
 # venv: importing orchestrator.py (defaults/rendering/patch) needs PyYAML.
-# One package, no requirements.txt, so check it by import.
 ensure_venv "${VENV}"
-if ! "${VENV}/bin/python" -c 'import yaml' 2>/dev/null; then
-  "${VENV}/bin/pip" install --quiet pyyaml ||
-    "${VENV}/bin/pip" install --quiet --index-url https://pypi.org/simple/ pyyaml
-fi
+venv_sync_requirements "${VENV}" benchmarking/automation/requirements.txt ||
+  "${VENV}/bin/pip" install --quiet --index-url https://pypi.org/simple/ \
+    --require-hashes -r benchmarking/automation/requirements.txt
 PY="${VENV}/bin/python"
 
 # --- pin the router if its current cpu differs --------------------------------
@@ -200,6 +198,7 @@ if [[ "${STATUS}" == "complete" ]]; then
     gcloud storage cat "${CAPACITY}"
   fi
   kubectl delete job "${JOB}" -n "${NAMESPACE}" >/dev/null
+  kubectl delete configmap "${JOB}" -n "${NAMESPACE}" --ignore-not-found >/dev/null
   echo ">>> ${NAME}: complete (tag ${TAG})"
 else
   echo ">>> ${NAME}: ${STATUS} — job/${JOB} kept for debugging:" >&2

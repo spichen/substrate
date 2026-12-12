@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -40,6 +40,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/spf13/pflag"
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/benchmarking/isolate/internal/fakeworker"
 	"go.ate.dev/substrate/internal/ateapiauth"
 	"go.ate.dev/substrate/internal/atelet"
@@ -50,7 +51,6 @@ import (
 	"go.ate.dev/substrate/internal/serverboot"
 	"go.ate.dev/substrate/internal/version"
 	"go.ate.dev/substrate/pkg/objectstorage"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -92,7 +92,7 @@ func main() {
 	if err := serverboot.SetLogLevel(*logLevelFlag); err != nil {
 		serverboot.Fatal(ctx, "Invalid --log-level", err)
 	}
-	if err := preview.Init(*previewFlags...); err != nil {
+	if _, err := preview.New(*previewFlags...); err != nil {
 		serverboot.Fatal(ctx, "Invalid --preview", err)
 	}
 	if err := applyTuningEnv(pflag.CommandLine, os.LookupEnv); err != nil {
@@ -132,8 +132,9 @@ func main() {
 	if err != nil {
 		serverboot.Fatal(ctx, "Failed to listen", err)
 	}
-	workers := ateapipb.NewWorkerServiceClient(ateapiConn)
-	h := &herder{delays: callDelays, storage: storage}
+	workers := ateapi.NewWorkerServiceClient(ateapiConn)
+	epochs := newWorkerEpochs()
+	h := &herder{delays: callDelays, storage: storage, epochs: epochs}
 	if *mintActorCertificate {
 		if h.csr, err = newActorCSR(); err != nil {
 			serverboot.Fatal(ctx, "Failed to create the actor CSR", err)
@@ -154,7 +155,7 @@ func main() {
 	// Its own server and listener, so each port admits only its own caller:
 	// ate-api-server on the herder's, fake-workersync on the relay's.
 	relaySrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(relayTLS)))
-	ateapipb.RegisterWorkerServiceServer(relaySrv, &relay{client: workers})
+	ateapi.RegisterWorkerServiceServer(relaySrv, &relay{client: workers, epochs: epochs})
 	health := &http.Server{Addr: *healthListenAddr, Handler: healthHandler(), ReadHeaderTimeout: 10 * time.Second}
 
 	slog.WarnContext(ctx, "Serving the fake atelet: actor lifecycle calls succeed without running any workload",

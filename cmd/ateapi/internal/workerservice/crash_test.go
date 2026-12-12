@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,30 +22,32 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc/codes"
 
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/ateletauth/ateletauthtest"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store/storetest"
 	"go.ate.dev/substrate/internal/apierror"
+	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/resources"
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
 )
 
-func crashRequest(actorUID string) *ateapipb.ReportActorCrashedRequest {
-	return &ateapipb.ReportActorCrashedRequest{
-		Worker:   &ateapipb.ObjectRef{Name: testWorkerName},
-		Actor:    &ateapipb.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
-		ActorUid: actorUID,
-		Message:  "cloud-hypervisor exited: signal: killed",
+func crashRequest(actorUID string) *ateapi.ReportActorCrashedRequest {
+	return &ateapi.ReportActorCrashedRequest{
+		Worker:        &ateapi.ObjectRef{Name: testWorkerName},
+		Actor:         &ateapi.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
+		ActorUid:      actorUID,
+		Message:       "cloud-hypervisor exited: signal: killed",
+		ActivationUid: "f91585ad-2435-4c49-bc02-1096554b774c",
 	}
 }
 
 func TestReportActorCrashed(t *testing.T) {
 	st, cleanup := storetest.SetupTestStore(t)
 	defer cleanup()
-	seedReportedWorker(t, st, testNode, &ateapipb.WorkerResources{Actors: 1})
+	seedReportedWorker(t, st, testNode, &ateapi.WorkerResources{Actors: 1})
 	actor := seedHostedActor(t, st, testWorkerName)
 	uid := actor.GetMetadata().GetUid()
 	control := &fakeControl{crashResp: actor}
-	s := New(st, control, testAteletSPIFFEID, nil, "", nil)
+	s := New(st, control, testAteletSPIFFEID, nil, "", nil, preview.NewForTest(t))
 
 	if _, err := s.ReportActorCrashed(ateletauthtest.ContextWith(ateletauthtest.CertOn(t, testNode)), crashRequest(uid)); err != nil {
 		t.Fatalf("ReportActorCrashed() failed: %v", err)
@@ -64,7 +66,7 @@ func TestReportActorCrashed(t *testing.T) {
 func TestReportActorCrashed_Refused(t *testing.T) {
 	st, cleanup := storetest.SetupTestStore(t)
 	defer cleanup()
-	seedReportedWorker(t, st, testNode, &ateapipb.WorkerResources{Actors: 1})
+	seedReportedWorker(t, st, testNode, &ateapi.WorkerResources{Actors: 1})
 	actor := seedHostedActor(t, st, testWorkerName)
 	uid := actor.GetMetadata().GetUid()
 	authed := ateletauthtest.ContextWith(ateletauthtest.CertOn(t, testNode))
@@ -73,11 +75,13 @@ func TestReportActorCrashed_Refused(t *testing.T) {
 	noMessage.Message = ""
 	longMessage := crashRequest(uid)
 	longMessage.Message = strings.Repeat("x", 4097)
+	invalidActivation := crashRequest(uid)
+	invalidActivation.ActivationUid = "invalid"
 
 	tests := []struct {
 		name string
 		ctx  context.Context
-		req  *ateapipb.ReportActorCrashedRequest
+		req  *ateapi.ReportActorCrashedRequest
 		want codes.Code
 	}{
 		{"unauthenticated", ateletauthtest.ContextWith(nil), crashRequest(uid), codes.Unauthenticated},
@@ -85,11 +89,12 @@ func TestReportActorCrashed_Refused(t *testing.T) {
 		{"stale actor incarnation", authed, crashRequest("3b9f1e77-2c4d-4a80-91be-6d5c8f0a7e21"), codes.NotFound},
 		{"no message", authed, noMessage, codes.InvalidArgument},
 		{"message too long", authed, longMessage, codes.InvalidArgument},
+		{"invalid activation UID", authed, invalidActivation, codes.InvalidArgument},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			control := &fakeControl{}
-			s := New(st, control, testAteletSPIFFEID, nil, "", nil)
+			s := New(st, control, testAteletSPIFFEID, nil, "", nil, preview.NewForTest(t))
 			_, err := s.ReportActorCrashed(tc.ctx, tc.req)
 			if got := apierror.Code(err); got != tc.want {
 				t.Fatalf("code = %v (err %v), want %v", got, err, tc.want)

@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2026 The Agent Substrate Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,7 +14,7 @@
 
 # Worker pool for the benchmark workloads. The ActorTemplates are not CRDs:
 # they live in the *-template.yaml.tmpl files next to this one and are
-# created through the ate API by workloads/deploy.sh with
+# created through the ate API by benchmarking/automation/workloads/ (and workloads/deploy.sh) with
 # `kubectl ate create actor-template`.
 
 apiVersion: v1
@@ -24,7 +24,7 @@ metadata:
 
 ---
 
-apiVersion: ate.dev/v1alpha1
+apiVersion: ate.dev/v1
 kind: WorkerPool
 metadata:
   name: benchmark-worker
@@ -44,3 +44,4 @@ spec:
       value: shared
       effect: NoSchedule
     ${WORKER_RESOURCES}
+    ${WORKER_NODE_AFFINITY}

@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -106,6 +106,19 @@ func TestCustomResponseNameMatchesMethod(t *testing.T) {
 			name: "a standard method is not checked",
 			api: methodAPI(rpc("GetWidget", "Widget", "Widget"),
 				resource("Widget", nil)),
+		},
+		{
+			name: "qualified List",
+			api: methodAPI(rpc("ListUsableWidgets", "Widget", "ListUsableWidgetsResponse"),
+				resource("Widget", nil)),
+		},
+		{
+			name: "qualified List with the wrong response",
+			api: methodAPI(rpc("ListUsableWidgets", "Widget", "ListWidgetsResponse"),
+				resource("Widget", nil)),
+			want: []lint.Finding{
+				{Subject: "test.Control.ListUsableWidgets", Message: `response message is named "ListWidgetsResponse", want "ListUsableWidgetsResponse"`},
+			},
 		},
 	}
 	for _, tt := range tests {
@@ -232,6 +245,18 @@ func TestStandardMethodNaming(t *testing.T) {
 			api: methodAPI(rpc("ListWidget", "Widget", "Widget"),
 				resource("Widget", nil)),
 			wantErr: "test.Control.ListWidget: a method named with List is a standard method - want List, then Widgets, or name it with a custom verb",
+		},
+		{
+			name: "top-level qualified List",
+			api: methodAPI(rpc("ListUsableWidgets", "Widget", "ListUsableWidgetsResponse"),
+				resource("Widget", nil)),
+		},
+		{
+			name: "qualified List of a subresource",
+			api: methodAPI(rpc("ListUsableWidgets", "Widget", "ListUsableWidgetsResponse"),
+				resource("Widget", []string{"Gadget"}),
+				resource("Gadget", nil)),
+			wantErr: "test.Control.ListUsableWidgets: a method named with List is a standard method - want List, then one of the parents Gadget, then Widgets, or name it with a custom verb",
 		},
 		{
 			name: "top-level Get naming a parent it doesn't have",

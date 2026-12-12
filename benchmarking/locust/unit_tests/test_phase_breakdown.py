@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2026 The Agent Substrate Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,7 +16,7 @@
 
 Run via: python3 benchmarking/locust/unit_tests/test_phase_breakdown.py
 Never contacts a cluster: pod logs come from a mocked CoreV1Api. Needs the
-kubernetes client: pip install -r benchmarking/locust/requirements.txt
+kubernetes client: pip install --require-hashes -r benchmarking/locust/requirements.txt
 """
 
 import contextlib
@@ -80,7 +80,7 @@ def append(api, stats=STATS_CSV):
         jsonl.write_text('{"metric": "grpc_ResumeActor"}\n')
         stats_csv.write_text(stats)
         out = io.StringIO()
-        with mock.patch.object(phase_breakdown, "_load_kube_config", return_value=True), \
+        with mock.patch.object(phase_breakdown, "load_kube_config", return_value=True), \
              mock.patch.object(phase_breakdown.client, "CoreV1Api", return_value=api), \
              contextlib.redirect_stdout(out):
             n = phase_breakdown.append_phase_breakdown(

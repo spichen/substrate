@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,14 +17,14 @@ package resources
 import (
 	"testing"
 
-	"go.ate.dev/substrate/pkg/proto/ateapipb"
+	"go.ate.dev/substrate/api/ateapi/v1"
 )
 
 func TestCovers(t *testing.T) {
 	tests := []struct {
 		name string
-		have *ateapipb.Resources
-		want *ateapipb.Resources
+		have *ateapi.Resources
+		want *ateapi.Resources
 		ok   bool
 	}{
 		{

@@ -1,6 +1,6 @@
 //go:build linux
 
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -61,6 +61,8 @@ func (n *SandboxNetwork) holdsNetNS() bool { return n.RuntimeNetNS > 0 }
 // SandboxNetworkConfig describes one actor's private networking.
 type SandboxNetworkConfig struct {
 	ActorUID string
+	// Families selects IPv4 or dual-stack networking. Zero defaults to IPv4.
+	Families IPFamilies
 
 	// Veth separates gVisor's interfaces from the kernel-owned gateway.
 	// MicroVMs use a tap in a single namespace instead.
@@ -86,6 +88,15 @@ func SetupSandboxNetwork(ctx context.Context, cfg SandboxNetworkConfig) (_ *Sand
 	if actorUID == "" {
 		return nil, fmt.Errorf("actornet: actor UID is required")
 	}
+	if cfg.Families == 0 {
+		cfg.Families = IPv4
+	}
+	if cfg.Families&^(IPv4|IPv6) != 0 {
+		return nil, fmt.Errorf("actornet: invalid IP families %d", cfg.Families)
+	}
+	if !cfg.Families.Has(IPv4) {
+		return nil, fmt.Errorf("actornet: IPv4 actor networking is required")
+	}
 
 	actorNSName := nodepath.ActorNetNSName(actorUID)
 	actorNS, err := netns.CreateNamed(actorNSName)
@@ -98,6 +109,9 @@ func SetupSandboxNetwork(ctx context.Context, cfg SandboxNetworkConfig) (_ *Sand
 			_ = netns.RemoveNamed(actorNSName)
 		}
 	}()
+	if err := netns.Do(ctx, actorNS, prepareNamespace); err != nil {
+		return nil, err
+	}
 
 	// Without a veth, atunnel shares the namespace with the runtime's tap.
 	atunnelNS := actorNS
@@ -114,7 +128,7 @@ func SetupSandboxNetwork(ctx context.Context, cfg SandboxNetworkConfig) (_ *Sand
 		}()
 		atunnelNS = outer
 	}
-	if err := setupGatewaySide(ctx, atunnelNS, cfg.EgressPort); err != nil {
+	if err := installEgressRules(atunnelNS, cfg.EgressPort, cfg.Families); err != nil {
 		return nil, err
 	}
 
@@ -123,6 +137,59 @@ func SetupSandboxNetwork(ctx context.Context, cfg SandboxNetworkConfig) (_ *Sand
 		RuntimeNetNS: actorNS,
 		GatewayNetNS: atunnelNS,
 	}, nil
+}
+
+// prepareNamespace pins sandboxSysctls and brings up lo. It must run before
+// the namespace has any link but lo: a link copies conf/default when it is
+// created, and a later write to conf/default does not reach links whose
+// settings the node had set explicitly.
+func prepareNamespace(context.Context) error {
+	if err := netns.SetSysctls(sandboxSysctls...); err != nil {
+		return err
+	}
+	// lo carries the namespace's own traffic. gVisor builds the actor's
+	// loopback from it.
+	return linkUp("lo")
+}
+
+// sandboxSysctls are set in every sandbox namespace, in this order. A new
+// namespace copies its IPv4 conf/all and conf/default from the node, where
+// kube-proxy and CNI plugins set their own values, and takes the kernel's
+// IPv6 defaults. Neither suits a link with an untrusted actor on the other end.
+var sandboxSysctls = []netns.Sysctl{
+	// atunnel answers the actor's DNS on 53, and the worker holds no
+	// CAP_NET_BIND_SERVICE. Per-namespace, so it grants nothing outside.
+	{Key: "net/ipv4/ip_unprivileged_port_start", Value: "0"},
+	// Nothing in a sandbox namespace routes. The forward chain in
+	// installEgressRules backs this up.
+	{Key: "net/ipv4/conf/all/forwarding", Value: "0"},
+	{Key: "net/ipv4/conf/default/forwarding", Value: "0"},
+	{Key: "net/ipv6/conf/all/forwarding", Value: "0"},
+	{Key: "net/ipv6/conf/default/forwarding", Value: "0"},
+	// conf/all/accept_redirects defaults to 1 and the kernel sets it back to
+	// 1 whenever conf/all/forwarding changes to 0, so it comes after
+	// forwarding. With forwarding off the kernel takes ICMP redirects when
+	// either conf/all or the interface allows them.
+	{Key: "net/ipv4/conf/all/accept_redirects", Value: "0"},
+	{Key: "net/ipv4/conf/default/accept_redirects", Value: "0"},
+	// kube-proxy's iptables mode enables this on nodes. It would deliver
+	// actor packets addressed to 127.0.0.0/8 to sockets in the gateway
+	// namespace.
+	{Key: "net/ipv4/conf/all/route_localnet", Value: "0"},
+	{Key: "net/ipv4/conf/default/route_localnet", Value: "0"},
+	// Drop packets from the actor that claim a gateway address as their
+	// source, carry a source route, or come from outside the /30.
+	{Key: "net/ipv4/conf/all/accept_local", Value: "0"},
+	{Key: "net/ipv4/conf/default/accept_local", Value: "0"},
+	{Key: "net/ipv4/conf/all/accept_source_route", Value: "0"},
+	{Key: "net/ipv4/conf/default/accept_source_route", Value: "0"},
+	{Key: "net/ipv4/conf/all/rp_filter", Value: "1"},
+	{Key: "net/ipv4/conf/default/rp_filter", Value: "1"},
+	// Don't take router advertisements or redirects from the actor. IPv6
+	// reads both only from the link's own copy, which it takes from
+	// conf/default when the link is created.
+	{Key: "net/ipv6/conf/default/accept_ra", Value: "0"},
+	{Key: "net/ipv6/conf/default/accept_redirects", Value: "0"},
 }
 
 // setupVethPair creates the gateway namespace and the veth pair joining it to
@@ -141,9 +208,12 @@ func setupVethPair(ctx context.Context, cfg SandboxNetworkConfig, actorNS netns.
 	}()
 
 	// Keep the kernel-owned peer outside gVisor's namespace.
-	if err := netns.Do(ctx, outer, func(context.Context) error {
+	if err := netns.Do(ctx, outer, func(ctx context.Context) error {
+		if err := prepareNamespace(ctx); err != nil {
+			return err
+		}
 		veth := &netlink.Veth{
-			LinkAttrs: netlink.LinkAttrs{Name: gatewayVethName},
+			LinkAttrs: netlink.LinkAttrs{Name: gatewayVethName, NumTxQueues: 1, NumRxQueues: 1},
 			PeerName:  ActorVethName,
 			// Create the peer directly in the actor's namespace. Moving a
 			// netdev across namespaces afterwards costs several times the
@@ -159,7 +229,12 @@ func setupVethPair(ctx context.Context, cfg SandboxNetworkConfig, actorNS netns.
 			return err
 		}
 		if err := netlink.AddrReplace(atSide, HostVethAddr); err != nil {
-			return fmt.Errorf("while assigning the atunnel-side address: %w", err)
+			return fmt.Errorf("while assigning the atunnel-side IPv4 address: %w", err)
+		}
+		if cfg.Families.Has(IPv6) {
+			if err := netlink.AddrReplace(atSide, HostVethIPv6Addr); err != nil {
+				return fmt.Errorf("while assigning the atunnel-side IPv6 address: %w", err)
+			}
 		}
 		if err := netlink.LinkSetUp(atSide); err != nil {
 			return err
@@ -171,28 +246,30 @@ func setupVethPair(ctx context.Context, cfg SandboxNetworkConfig, actorNS netns.
 
 	// gVisor imports these addresses and routes into its network stack.
 	if err := netns.Do(ctx, actorNS, func(context.Context) error {
-		// The runtime namespace has no reason to route.
-		if err := netns.DisableForwarding(); err != nil {
-			return err
-		}
-		// Loopback lets the actor reach its own address.
-		if err := linkUp("lo"); err != nil {
-			return err
-		}
 		eth0, err := netlink.LinkByName(ActorVethName)
 		if err != nil {
 			return err
 		}
 		if err := netlink.AddrReplace(eth0, ActorVethAddr); err != nil {
-			return fmt.Errorf("while assigning the actor address: %w", err)
+			return fmt.Errorf("while assigning the actor IPv4 address: %w", err)
+		}
+		if cfg.Families.Has(IPv6) {
+			if err := netlink.AddrReplace(eth0, ActorVethIPv6Addr); err != nil {
+				return fmt.Errorf("while assigning the actor IPv6 address: %w", err)
+			}
 		}
 		if err := netlink.LinkSetUp(eth0); err != nil {
 			return err
 		}
-		return netlink.RouteReplace(&netlink.Route{
-			LinkIndex: eth0.Attrs().Index,
-			Gw:        ActorVethGwIP,
-		})
+		if err := netlink.RouteReplace(&netlink.Route{LinkIndex: eth0.Attrs().Index, Gw: ActorVethGwIP}); err != nil {
+			return err
+		}
+		if cfg.Families.Has(IPv6) {
+			if err := netlink.RouteReplace(&netlink.Route{LinkIndex: eth0.Attrs().Index, Gw: ActorVethIPv6GwIP}); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return 0, err
 	}
@@ -207,36 +284,16 @@ func linkUp(name string) error {
 	return netlink.LinkSetUp(link)
 }
 
-// setupGatewaySide brings up lo and puts atunnel in front of the actor's TCP.
-func setupGatewaySide(ctx context.Context, ns netns.Handle, egressPort uint16) error {
-	if err := netns.Do(ctx, ns, func(context.Context) error {
-		// atunnel answers the actor's DNS on 53 (requiring unprivileged port bind),
-		// and actor packets must never route. Configure both under a single
-		// /proc/sys remount.
-		if err := netns.SetSysctls(
-			netns.Sysctl{Key: "net/ipv4/ip_unprivileged_port_start", Value: "0"},
-			netns.Sysctl{Key: "net/ipv4/conf/all/forwarding", Value: "0"},
-			netns.Sysctl{Key: "net/ipv4/conf/default/forwarding", Value: "0"},
-			netns.Sysctl{Key: "net/ipv6/conf/all/forwarding", Value: "0"},
-			netns.Sysctl{Key: "net/ipv6/conf/default/forwarding", Value: "0"},
-		); err != nil {
-			return err
-		}
-		return linkUp("lo")
-	}); err != nil {
-		return err
-	}
-	return installEgressRules(ns, egressPort)
-}
-
-// installEgressRules rejects link-local traffic before it reaches the egress PEP,
-// then redirects other TCP egress to atunnel. The actor's own /30 is excluded
-// from both rules so ingress replies and DNS reach their local sockets.
-func installEgressRules(ns netns.Handle, egressPort uint16) error {
+// installEgressRules filters both IP families, then redirects enabled families'
+// TCP egress to atunnel. The actor's own subnet is excluded so ingress replies
+// and DNS reach their local sockets.
+func installEgressRules(ns netns.Handle, egressPort uint16, families IPFamilies) error {
 	const (
-		icmpNetUnreachable                          = 0
+		icmpDestinationUnreachable                  = 0
 		icmpDestinationAdministrativelyProhibited   = 13
 		icmpv6DestinationAdministrativelyProhibited = 1
+		icmpv6NeighborSolicitation                  = 135
+		icmpv6NeighborAdvertisement                 = 136
 	)
 
 	if egressPort == 0 {
@@ -248,22 +305,20 @@ func installEgressRules(ns netns.Handle, egressPort uint16) error {
 	}
 	defer func() { _ = c.CloseLasting() }()
 
-	var ipv4Table *nftables.Table
 	for _, family := range []struct {
+		flag        IPFamilies
 		tableFamily nftables.TableFamily
 		name        string
 		addressLen  uint32
 		dstOffset   uint32
 		rejectCode  uint8
-		isPrefix    func(netip.Prefix) bool
+		subnet      netip.Prefix
+		linkLocal   netip.Prefix
 	}{
-		{nftables.TableFamilyIPv4, "worker-actor", 4, 16, icmpDestinationAdministrativelyProhibited, func(prefix netip.Prefix) bool { return prefix.Addr().Is4() }},
-		{nftables.TableFamilyIPv6, "worker-actor-v6", 16, 24, icmpv6DestinationAdministrativelyProhibited, func(prefix netip.Prefix) bool { return prefix.Addr().Is6() }},
+		{IPv4, nftables.TableFamilyIPv4, "worker-actor", 4, 16, icmpDestinationAdministrativelyProhibited, netip.MustParsePrefix(ActorVethSubnet), netip.MustParsePrefix("169.254.0.0/16")},
+		{IPv6, nftables.TableFamilyIPv6, "worker-actor-v6", 16, 24, icmpv6DestinationAdministrativelyProhibited, netip.MustParsePrefix(ActorVethIPv6Subnet), netip.MustParsePrefix("fe80::/10")},
 	} {
 		table := c.AddTable(&nftables.Table{Family: family.tableFamily, Name: family.name})
-		if family.tableFamily == nftables.TableFamilyIPv4 {
-			ipv4Table = table
-		}
 		// Backs up the forwarding sysctls: nothing in this namespace is routed.
 		dropPolicy := nftables.ChainPolicyDrop
 		c.AddChain(&nftables.Chain{
@@ -275,85 +330,62 @@ func installEgressRules(ns netns.Handle, egressPort uint16) error {
 			Name: "disallowed-egress", Table: table, Type: nftables.ChainTypeFilter,
 			Hooknum: nftables.ChainHookPrerouting, Priority: nftables.ChainPriorityRaw,
 		})
-		if family.tableFamily == nftables.TableFamilyIPv4 {
-			c.AddRule(&nftables.Rule{Table: table, Chain: filter, Exprs: []expr.Any{
-				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: family.dstOffset, Len: family.addressLen},
-				&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: actorSubnetMask, Xor: []byte{0, 0, 0, 0}},
-				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: actorSubnetBase},
-				&expr.Verdict{Kind: expr.VerdictAccept},
-			}})
-		}
-		for _, prefix := range linkLocalEgressCIDRRanges {
-			if !family.isPrefix(prefix) {
-				continue
+		// Accept the actor subnet and IPv6 neighbor discovery, reject link-local
+		// and non-TCP traffic, then redirect other TCP traffic to atunnel.
+		subnetMask := net.CIDRMask(family.subnet.Bits(), int(family.addressLen*8))
+		subnetBase := family.subnet.Addr().AsSlice()
+		c.AddRule(&nftables.Rule{Table: table, Chain: filter, Exprs: []expr.Any{
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: family.dstOffset, Len: family.addressLen},
+			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: family.addressLen, Mask: subnetMask, Xor: make([]byte, family.addressLen)},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: subnetBase},
+			&expr.Verdict{Kind: expr.VerdictAccept},
+		}})
+		if family.flag == IPv6 {
+			for _, messageType := range []byte{icmpv6NeighborSolicitation, icmpv6NeighborAdvertisement} {
+				expressions := append(l4ProtocolEqual(unix.IPPROTO_ICMPV6),
+					&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 1},
+					&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{messageType}},
+					&expr.Verdict{Kind: expr.VerdictAccept},
+				)
+				c.AddRule(&nftables.Rule{Table: table, Chain: filter, Exprs: expressions})
 			}
-			mask := net.CIDRMask(prefix.Bits(), int(family.addressLen*8))
-			address := prefix.Addr().AsSlice()
-			expressions := []expr.Any{
-				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: family.dstOffset, Len: family.addressLen},
-			}
-			expressions = append(expressions,
-				&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: family.addressLen, Mask: mask, Xor: make([]byte, family.addressLen)},
-				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: address},
-				&expr.Reject{Type: unix.NFT_REJECT_ICMP_UNREACH, Code: family.rejectCode},
-			)
-			c.AddRule(&nftables.Rule{Table: table, Chain: filter, Exprs: expressions})
 		}
-		if family.tableFamily == nftables.TableFamilyIPv4 {
-			// With forwarding off, the kernel drops unroutable packets silently instead
-			// of returning ICMP net unreachable. Reject non-TCP egress leaving the /30
-			// so UDP or ping fails fast rather than waiting out a timeout.
-			expressions := append(l4ProtocolNotEqual(unix.IPPROTO_TCP),
-				&expr.Reject{Type: unix.NFT_REJECT_ICMP_UNREACH, Code: icmpNetUnreachable},
-			)
-			c.AddRule(&nftables.Rule{Table: table, Chain: filter, Exprs: expressions})
+		linkLocalMask := net.CIDRMask(family.linkLocal.Bits(), int(family.addressLen*8))
+		c.AddRule(&nftables.Rule{Table: table, Chain: filter, Exprs: []expr.Any{
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: family.dstOffset, Len: family.addressLen},
+			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: family.addressLen, Mask: linkLocalMask, Xor: make([]byte, family.addressLen)},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: family.linkLocal.Addr().AsSlice()},
+			&expr.Reject{Type: unix.NFT_REJECT_ICMP_UNREACH, Code: family.rejectCode},
+		}})
+		c.AddRule(&nftables.Rule{Table: table, Chain: filter, Exprs: append(l4ProtocolNotEqual(unix.IPPROTO_TCP),
+			&expr.Reject{Type: unix.NFT_REJECT_ICMP_UNREACH, Code: icmpDestinationUnreachable},
+		)})
+
+		if !families.Has(family.flag) {
+			continue
 		}
+		prerouting := c.AddChain(&nftables.Chain{
+			Name: "prerouting", Table: table, Type: nftables.ChainTypeNAT,
+			Hooknum: nftables.ChainHookPrerouting, Priority: nftables.ChainPriorityNATDest,
+		})
+		expressions := []expr.Any{
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: family.dstOffset, Len: family.addressLen},
+			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: family.addressLen, Mask: subnetMask, Xor: make([]byte, family.addressLen)},
+			&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: subnetBase},
+		}
+		expressions = append(expressions, l4ProtocolEqual(unix.IPPROTO_TCP)...)
+		expressions = append(expressions,
+			&expr.Immediate{Register: 1, Data: binaryutil.BigEndian.PutUint16(egressPort)},
+			&expr.Redir{RegisterProtoMin: 1},
+		)
+		c.AddRule(&nftables.Rule{Table: table, Chain: prerouting, Exprs: expressions})
 	}
-
-	prerouting := c.AddChain(&nftables.Chain{
-		Name: "prerouting", Table: ipv4Table, Type: nftables.ChainTypeNAT,
-		Hooknum: nftables.ChainHookPrerouting, Priority: nftables.ChainPriorityNATDest,
-	})
-
-	// Offset of the destination address in an IPv4 header.
-	const ipv4HeaderDst = 16
-	exprs := []expr.Any{
-		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: ipv4HeaderDst, Len: 4},
-		&expr.Bitwise{
-			SourceRegister: 1, DestRegister: 1, Len: 4,
-			Mask: actorSubnetMask, Xor: []byte{0, 0, 0, 0},
-		},
-		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: actorSubnetBase},
-	}
-	exprs = append(exprs, l4ProtocolEqual(unix.IPPROTO_TCP)...)
-	exprs = append(exprs,
-		&expr.Immediate{Register: 1, Data: binaryutil.BigEndian.PutUint16(egressPort)},
-		&expr.Redir{RegisterProtoMin: 1},
-	)
-	c.AddRule(&nftables.Rule{Table: ipv4Table, Chain: prerouting, Exprs: exprs})
 
 	if err := c.Flush(); err != nil {
 		return fmt.Errorf("while installing the actor egress redirect: %w", err)
 	}
 	return nil
 }
-
-// linkLocalEgressCIDRRanges cover all IPv4 and IPv6 link-local space. The
-// nftables chain accepts the actor's 169.254.17.0/30 first because that network
-// carries actor ingress and DNS relay traffic.
-var linkLocalEgressCIDRRanges = []netip.Prefix{
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("fe80::/10"),
-}
-
-// The actor subnet, in the form the nftables comparison takes.
-var actorSubnetBase, actorSubnetMask = func() ([]byte, []byte) {
-	_, subnet, err := net.ParseCIDR(ActorVethSubnet)
-	if err != nil {
-		panic(fmt.Sprintf("parsing constant actor subnet %q: %v", ActorVethSubnet, err))
-	}
-	return subnet.IP.To4(), subnet.Mask
-}()
 
 // gatewayVethName is the veth peer in the gateway namespace.
 const gatewayVethName = "atside"

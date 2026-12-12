@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Copyright 2026 Google LLC
+# Copyright 2026 The Agent Substrate Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -23,8 +23,9 @@
 #     certificate, cannot open a tunnel: the gateway trusts the actor-identity
 #     CA, so the mTLS handshake itself is refused.
 #
-# Prerequisites: a substrate cluster with `--deploy-demo-egress` applied, plus
-# kubectl and kubectl-ate on PATH. See demos/egress/README.md.
+# Prerequisites: a substrate cluster with `ate-setup deploy demo egress` applied, plus
+# kubectl and kubectl-ate on PATH. The install's --ingress-allowed-spiffe-ids
+# must include spiffe://cluster.local/ns/ate-system/sa/atenet-client. See demos/egress/README.md.
 #
 # Usage:
 #   demos/egress/test-egress.sh            # run the tests
@@ -32,7 +33,12 @@
 
 set -o errexit -o nounset -o pipefail
 
-CTX="${KUBECTL_CONTEXT:-kind-kind}"
+# Target the cluster ate-setup deploys to: KUBECTL_CONTEXT, else the kind
+# cluster when ATE_INSTALL_KIND=true, else the current context.
+if [[ -z "${KUBECTL_CONTEXT:-}" && "${ATE_INSTALL_KIND:-}" == "true" ]]; then
+  KUBECTL_CONTEXT="kind-${KIND_CLUSTER_NAME:-kind}"
+fi
+CTX="${KUBECTL_CONTEXT:-$(kubectl config current-context)}"
 # The actor lives in the demo's atespace: --template resolves the
 # template by name within the actor's own atespace.
 ATESPACE="${ATESPACE:-ate-demo-egress}"
@@ -91,7 +97,9 @@ ${K} -n "${TARGET_NS}" create deployment whoami --image=traefik/whoami >/dev/nul
 ${K} -n "${TARGET_NS}" expose deployment whoami --port="${TARGET_PORT}" --target-port=80 >/dev/null 2>&1 || true
 ${K} -n "${TARGET_NS}" rollout status deployment/whoami --timeout=120s
 TARGET_IP=$(${K} -n "${TARGET_NS}" get svc whoami -o jsonpath='{.spec.clusterIP}')
-info "target = ${TARGET_IP}:${TARGET_PORT}"
+TARGET_AUTHORITY="${TARGET_IP}:${TARGET_PORT}"
+if [[ "${TARGET_IP}" == *:* ]]; then TARGET_AUTHORITY="[${TARGET_IP}]:${TARGET_PORT}"; fi
+info "target = ${TARGET_AUTHORITY}"
 
 log "create + resume Actor ${ATESPACE}/${ACTOR}, allow all its egress"
 ${KATE} create atespace "${ATESPACE}" >/dev/null 2>&1 || true
@@ -118,12 +126,11 @@ wait_egress_log() { for _ in $(seq 1 10); do if egress_log_since "$1" | grep -qE
 log "POSITIVE — real Actor egress is tunneled through the gateway (expect 200)"
 ##############################################################################
 BEFORE=$(egress_log_count)
-${K} -n ate-system port-forward service/atenet-router 18099:80 >/tmp/egress-pf.log 2>&1 &
+${KATE} proxy actor "${ACTOR}" 18099:80 -a "${ATESPACE}" >/tmp/egress-pf.log 2>&1 &
 PF=$!; sleep 4
 CODE=$(curl -s -o /tmp/egress-body.txt -w '%{http_code}' -X POST http://localhost:18099/ \
-  -H "ate-target-actor: ${ATESPACE}/${ACTOR}" \
   -H 'Content-Type: application/json' \
-  -d "{\"url\":\"http://${TARGET_IP}:${TARGET_PORT}/\"}" || true)
+  -d "{\"url\":\"http://${TARGET_AUTHORITY}/\"}" || true)
 kill "${PF}" >/dev/null 2>&1 || true
 sleep 1
 info "actor round-trip HTTP ${CODE}"
@@ -137,11 +144,11 @@ fi
 if [[ "${DATAPLANE}" == "envoy" ]]; then
   # Envoy's access log identifies the peer by its certificate SAN, not by any
   # header the actor could have written.
-  ALLOWED_LOG_PATTERN="actor/${ACTOR}.*code=200"
+  ALLOWED_LOG_PATTERN="worker-for-actor/${ATESPACE}/${ACTOR}.*code=200"
 else
   # agentgateway's structured access log records the CONNECT authority. Actor
   # authentication is also covered by the successful request and negative test.
-  ALLOWED_LOG_PATTERN="substrate.connect.authority.*${TARGET_IP}:${TARGET_PORT}"
+  ALLOWED_LOG_PATTERN="substrate.connect.authority.*${TARGET_AUTHORITY//\[/\\[}"
 fi
 if LINE=$(wait_egress_log "${BEFORE}" "${ALLOWED_LOG_PATTERN}"); then
   pass "gateway logged the CONNECT: ${LINE}"
@@ -192,7 +199,7 @@ PROBE=$(${K} -n ate-system exec ${PROBE_POD} -- sh -c "curl -s -o /dev/null -w '
   --proxy-cacert /run/servicedns.podcert.ate.dev/trust-bundle.pem \
   --proxy-cert /run/podidentity.podcert.ate.dev/credential-bundle.pem \
   --proxy-key /run/podidentity.podcert.ate.dev/credential-bundle.pem \
-  --proxytunnel -x https://atenet-egress.ate-system.svc:443 http://${TARGET_IP}:${TARGET_PORT}/; echo \" exit=\$?\"" || true)
+  --proxytunnel -x https://atenet-egress.ate-system.svc:443 http://${TARGET_AUTHORITY}/; echo \" exit=\$?\"" || true)
 CODE=${PROBE%% *}
 info "pod-identity CONNECT attempt: http_connect=${CODE:-000}${PROBE#"${CODE}"}"
 if [[ "${CODE}" != "200" ]]; then

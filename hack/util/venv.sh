@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Copyright 2026 Google LLC
+# Copyright 2026 The Agent Substrate Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -40,15 +40,14 @@ ensure_venv() {
   # --clear is required: plain `python3 -m venv` and --upgrade both leave a
   # dangling bin/python3 in place.
   python3 -m venv --clear "${venv}"
-  # Only on create: this one asks the index every run.
-  "${venv}/bin/pip" install --quiet --upgrade pip
 }
 
-# venv_sync_requirements installs $2 (a requirements.txt) into the venv at $1.
+# venv_sync_requirements installs $2 (a requirements.txt compiled by
+# hack/update/python-requirements.sh) into the venv at $1, checking hashes.
 # Cheap to repeat: pip satisfies an unchanged file from installed metadata
 # without asking the index.
 venv_sync_requirements() {
   local venv="$1"
   local requirements="$2"
-  "${venv}/bin/pip" install --quiet -r "${requirements}"
+  "${venv}/bin/pip" install --quiet --require-hashes -r "${requirements}"
 }

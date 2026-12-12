@@ -1,6 +1,6 @@
 //go:build linux
 
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -72,8 +72,30 @@ func TestRPCsRejectInvalidRequests(t *testing.T) {
 	}
 }
 
+// A worker process starts no workload before it registers: the control plane
+// could not tell which process ran it. Unavailable so the caller retries.
+func TestStartupRPCsRejectedBeforeRegistration(t *testing.T) {
+	s := &AteWorkerService{}
+	ctx := context.Background()
+	for name, call := range map[string]func() error{
+		"RunWorkload": func() error {
+			_, err := s.RunWorkload(ctx, validRunRequest())
+			return err
+		},
+		"RestoreWorkload": func() error {
+			_, err := s.RestoreWorkload(ctx, validRestoreRequest())
+			return err
+		},
+	} {
+		if got := apierror.Code(call()); got != codes.Unavailable {
+			t.Errorf("%s() before registration code = %v, want %v", name, got, codes.Unavailable)
+		}
+	}
+}
+
 func TestRPCsRejectUntrustedRunscPath(t *testing.T) {
 	s := &AteWorkerService{}
+	s.epoch.Store(1)
 	ctx := context.Background()
 	for name, call := range map[string]func() error{
 		"RunWorkload": func() error {
@@ -180,7 +202,7 @@ func TestSandboxLogAttribution(t *testing.T) {
 	}
 	const logTime = "2026-10-08T03:40:00Z"
 	const jsonMessage = "container.go:123] cannot start container"
-	const jsonLine = `{"msg":"container.go:123] cannot start container","level":"warning","time":"2026-10-08T03:40:00Z","ate.actor.name":"forged"}`
+	const jsonLine = `{"msg":"container.go:123] cannot start container","level":"warning","time":"2026-10-08T03:40:00Z","ate.actor.name":"forged","log.iostream":"stdout"}`
 	if _, err := fmt.Fprintln(pw, jsonLine); err != nil {
 		t.Fatalf("write json line: %v", err)
 	}
@@ -213,6 +235,9 @@ func TestSandboxLogAttribution(t *testing.T) {
 	actorName := string(ateattr.ActorNameKey)
 	containerName := string(ateattr.ActorContainerNameKey)
 	for name, record := range map[string]map[string]any{"json": jsonRecord, "plain": plainRecord} {
+		if v, ok := record["log.iostream"]; ok {
+			t.Errorf("%s record: log.iostream = %v, want absent for combined streams", name, v)
+		}
 		labels, ok := record["labels"].(map[string]any)
 		if !ok {
 			t.Fatalf("%s record has no labels group: %v", name, record)
