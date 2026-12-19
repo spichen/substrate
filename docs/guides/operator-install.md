@@ -20,6 +20,9 @@ PodCertificateRequest and ClusterTrustBundle APIs in `certificates.k8s.io`,
 served at `v1` or `v1beta1`, and its pods mount `podCertificate` and
 `clusterTrustBundle` projected volumes.
 
+Worker nodes need Linux 6.7 or later, or 6.6.23 or later on the 6.6 line. Actor
+root filesystems use the overlayfs `lowerdir+` option.
+
 Kubernetes 1.37 and later serve both APIs at `v1` and turn these features on by
 default.
 
@@ -326,6 +329,7 @@ demos, the [benchmarks](benchmarking.md#settings), and the
 | `atenet.dataplane`                           | `ATE_ATENET_DATAPLANE`                          | `--atenet-dataplane`                               | `envoy`               | (global)                                 |
 | `atenet.egress.additionalExtprocService`     | `ATE_ADDITIONAL_EGRESS_EXTPROC_SERVICE`         | `--experimental-additional-egress-extproc-service` | —                     | (global)                                 |
 | `atenet.egress.credentialProvider`           | `ATE_CREDENTIAL_PROVIDER`                       | `--credential-provider`                            | —                     | (global)                                 |
+| `atenet.egress.pepCacheTTL`                  | `ATE_EGRESS_PEP_CACHE_TTL`                      | `--egress-pep-cache-ttl`                           | `5s`                  | (global)                                 |
 | `atenet.egress.skip`                         | `ATE_INSTALL_NO_ATENET_EGRESS`                  | `--no-atenet-egress`                               | `false`               | (global)                                 |
 | `atenet.egress.upstreamCABundleConfigMap`    | `ATE_EGRESS_UPSTREAM_CA_BUNDLE_CONFIGMAP`       | `--egress-upstream-ca-bundle-configmap`            | —                     | (global)                                 |
 | `atenet.router.skip`                         | `ATE_INSTALL_NO_ATENET_ROUTER`                  | `--no-atenet-router`                               | `false`               | (global)                                 |

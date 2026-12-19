@@ -702,12 +702,9 @@ func (x *XdsServer) UpdateSnapshot() error {
 	return x.snapshot.SetSnapshot(context.Background(), NodeID, snapshot)
 }
 
+// Serve starts the xDS gRPC server. Callers must call UpdateSnapshot at
+// least once before calling Serve.
 func (x *XdsServer) Serve(ctx context.Context, lis net.Listener) error {
-	// Ensure a first snapshot is deployed
-	if err := x.UpdateSnapshot(); err != nil {
-		slog.ErrorContext(ctx, "Warning - initial xDS setup update failed", slog.String("err", err.Error()))
-	}
-
 	grpcServer := grpc.NewServer(
 		grpc.StatsHandler(otelgrpc.NewServerHandler()),
 	)
@@ -889,7 +886,14 @@ func (x *XdsServer) buildUpstreamTransportSocket() *corev3.TransportSocket {
 		}
 	}
 
-	upstreamTls := &tlsv3.UpstreamTlsContext{CommonTlsContext: commonTls}
+	// MaxSessionKeys 0 turns off TLS session resumption. On a resumed
+	// handshake the worker sends no certificate, so Envoy checks the one it
+	// saved earlier. That check fails after the worker rotates its
+	// certificate and the old one expires.
+	upstreamTls := &tlsv3.UpstreamTlsContext{
+		CommonTlsContext: commonTls,
+		MaxSessionKeys:   wrapperspb.UInt32(0),
+	}
 	upstreamTlsAny := newAny(upstreamTls)
 	return &corev3.TransportSocket{
 		Name: "envoy.transport_sockets.tls",
